@@ -887,13 +887,21 @@ export function makeBaizhiPlugin(site = BAIZHI) {
               // 优先用无头受控浏览器跑官方控制台（官方前端自己算 interaction），
               // 失败再回落 HTTP。测试 / 无窗环境用 MAGPIE_PLUGIN_DISABLE_BROWSER=1 关掉。
               const result = await claimDailyCredit(credential, site, {
-                // 无头浏览器领积分：**默认关**。机制本身是通的（无头 Edge + 注入会话 +
-                // 官方控制台 + 真实 CDP 点击，官方前端自己发请求），但 2026-11-24 实测
-                // 3 次全部被上游判 captcha_required（页面弹「请按下图顺序点击四个图形」），
-                // 钱包一分没变 —— 开了只会每次多起一个 Chromium 却仍领不到。
-                // 按「纯正向 / 有代价的不做」：默认关，账号没被风控过往的可以显式打开。
+                // 无头浏览器领积分：**默认开**（0.2.49 起）。
+                //
+                // 0.2.47 曾默认关掉它，原因不是「浏览器路径不通」，而是浏览器路径当时
+                // 只做到「点领取按钮」，接着上游必然弹点选图片验证码（「请按下图顺序
+                // 点击四个图形」），而那时插件不会解 —— 开了只是每次多起一个 Chromium
+                // 却仍领不到。2026-12-06 补齐了验证码那段（`captcha-solve.mjs`：
+                // 会话里的识图模型读 4 个中文词 + 3×3 emoji 网格，再按格子中心做真实
+                // 鼠标点击），真机两个账号实测 `claimed: true / +100 积分`。
+                //
+                // 仍然保留显式关闭：`MAGPIE_BAIZHI_BROWSER_CLAIM=0` 或
+                // `MAGPIE_PLUGIN_DISABLE_BROWSER=1`（无窗环境 / 不想让机器起浏览器）。
+                // 验证码解不了时 `captcha-solve.mjs` 会回落成「请到控制台手动领取」，
+                // 绝不把失败记成已领取。
                 browser:
-                  process.env.MAGPIE_BAIZHI_BROWSER_CLAIM === "1" &&
+                  process.env.MAGPIE_BAIZHI_BROWSER_CLAIM !== "0" &&
                   process.env.MAGPIE_PLUGIN_DISABLE_BROWSER !== "1",
               })
               // 宿主只在 claimed 时记录领取时间；已领取也必须回 claimed，否则卡片会一直黄灯。
