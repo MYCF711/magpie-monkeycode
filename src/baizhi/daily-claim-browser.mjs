@@ -22,7 +22,15 @@ import { existsSync, rmSync } from "node:fs"
 
 import { findBrowser } from "../browser-login.mjs"
 import { cdpSend, openControlledBrowser } from "../session-login.mjs"
+import {
+  CAPTCHA_MAX_ROUNDS,
+  CAPTCHA_POINTS,
+  cellsToPagePoints,
+  solveCaptchaWithVision,
+} from "./captcha-solve.mjs"
 import { fetchWallet } from "./credits.mjs"
+
+export { CAPTCHA_MAX_ROUNDS, cellsToPagePoints, solveCaptchaWithVision }
 
 /** 官方控制台；每日积分入口在控制台首页的卡片里。 */
 export const DAILY_CLAIM_CONSOLE_URL = "https://baizhi.cloud/console"
@@ -122,6 +130,50 @@ export const CAPTCHA_SCRIPT = `(() => {
   return { body: body.slice(0, 800), dialogs, bigImages };
 })()`
 
+/**
+ * 读验证码弹窗里的两张图与「确认领取」按钮状态（只读）。
+ *
+ * 两张图靠**尺寸**区分（实测两次都是这个规律），不靠 DOM 顺序 —— 顺序属于实现细节：
+ *   - 缩略图：宽而扁（实测 200×60 与 340×340 之外的宽扁形态），里面是 4 个中文词；
+ *   - 主图：接近正方形且较大（实测 340×340），是 3×3 的 emoji 网格。
+ *
+ * `imageRect` 给的是**页面坐标**，真实鼠标点击要按它缩放（见 captcha-solve.mjs 的说明）。
+ */
+export const CAPTCHA_DIALOG_SCRIPT = `(() => {
+  const images = [];
+  for (const el of document.querySelectorAll("img[src^='data:image']")) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 50 || rect.height < 20) continue;
+    images.push({
+      w: Math.round(rect.width), h: Math.round(rect.height),
+      left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+      src: el.src,
+    });
+  }
+  if (images.length < 2) return { ok: false, reason: "images", count: images.length };
+  // 主图 = 最大且近似正方形的那张；缩略图 = 剩下的里最宽扁的那张。
+  const area = (i) => i.width * i.height;
+  const squareness = (i) => Math.abs(i.width - i.height) / Math.max(i.width, i.height);
+  const master = [...images].sort((a, b) => (squareness(a) - squareness(b)) || (area(b) - area(a)))[0];
+  const rest = images.filter((i) => i !== master);
+  const thumb = [...rest].sort((a, b) => (b.width / Math.max(1, b.height)) - (a.width / Math.max(1, a.height)))[0];
+  if (!master || !thumb) return { ok: false, reason: "shape", count: images.length };
+  const confirm = [...document.querySelectorAll("button")]
+    .find((b) => (b.textContent || "").includes("确认领取"));
+  let confirmRect = null;
+  if (confirm) {
+    const r = confirm.getBoundingClientRect();
+    confirmRect = { x: r.x + r.width / 2, y: r.y + r.height / 2, disabled: confirm.disabled === true };
+  }
+  return {
+    ok: true,
+    thumb: thumb.src,
+    master: master.src,
+    imageRect: { left: master.left, top: master.top, width: master.width, height: master.height },
+    confirm: confirmRect,
+  };
+})()`
+
 /** 把 `a=1; b=2` 拆成 cookie 对；空值 / 畸形段直接跳过。 */
 export function cookiePairs(raw) {
   if (typeof raw !== "string") return []
@@ -156,6 +208,171 @@ async function readPage(send, ws, nextId, expression) {
   }).catch(() => undefined)
   return result?.result?.value
 }
+
+/**
+ * 在真实鼠标上按「人手轨迹」点一个点：移进来 → 按下 → 松开。
+ *
+ * ⚠ 只用 `Input.dispatchMouseEvent`，不构造任何 JS 事件 —— 合成事件的
+ * `isTrusted` 是 false，风控一眼看穿（见本文件顶部三条硬约束第 3 条）。
+ */
+async function clickAt(send, ws, nextId, sleep, x, y) {
+  await send(ws, nextId(), "Input.dispatchMouseEvent", {
+    type: "mouseMoved", x: Math.round(x - 9), y: Math.round(y - 4), button: "none", buttons: 0,
+  }).catch(() => {})
+  await sleep(70)
+  await send(ws, nextId(), "Input.dispatchMouseEvent", {
+    type: "mouseMoved", x: Math.round(x), y: Math.round(y), button: "none", buttons: 0,
+  }).catch(() => {})
+  await sleep(60)
+  await send(ws, nextId(), "Input.dispatchMouseEvent", {
+    type: "mousePressed", x: Math.round(x), y: Math.round(y), button: "left", buttons: 1, clickCount: 1,
+  }).catch(() => {})
+  await sleep(80)
+  await send(ws, nextId(), "Input.dispatchMouseEvent", {
+    type: "mouseReleased", x: Math.round(x), y: Math.round(y), button: "left", buttons: 0, clickCount: 1,
+  }).catch(() => {})
+}
+
+/**
+ * 处理「点选图片验证码」弹窗：识图 → 真实鼠标点 4 个格子 → 点「确认领取」。
+ *
+ * 每轮都重新读图（判错时上游会换一张新的），最多 `maxRounds` 轮。
+ * 返回的 `kind` 与 {@link claimDailyCredit} 的口径一致：
+ *   - `claimed`：页面自己发了请求、钱包确认到账；
+ *   - `captcha`：解不了 / 连续判错 —— 如实让用户去控制台手动领；
+ *   - `failed`：网络或页面异常。
+ *
+ * @param {object} handle openControlledBrowser 的返回值
+ * @param {object} o
+ * @param {Function} o.send cdpSend
+ * @param {() => number} o.nextId
+ * @param {Function} o.sleep
+ * @param {() => number} o.now
+ * @param {number} o.deadline 整体截止时间
+ * @param {(cap:number)=>number} o.remaining 剩余预算（毫秒）
+ * @param {Function} [o.solve] 识图，默认 solveCaptchaWithVision（单测注入假实现）
+ * @param {number} [o.maxRounds]
+ * @param {Function} [o.readWallet] 回读钱包，默认 HTTP fetchWallet
+ * @param {string} o.cookie
+ * @param {object} o.site
+ * @param {Function} o.fetchImpl
+ * @returns {Promise<{kind:"claimed"|"captcha"|"failed", credit?:number, message?:string}>}
+ */
+export async function solveCaptchaInPage(handle, {
+  send = cdpSend,
+  nextId,
+  sleep = defaultSleep,
+  now = Date.now,
+  deadline,
+  remaining,
+  solve,
+  maxRounds = CAPTCHA_MAX_ROUNDS,
+  readWallet,
+  cookie,
+  site,
+  fetchImpl = fetch,
+  walletBefore,
+} = {}) {
+  const runSolve = solve ?? ((options) => solveCaptchaWithVision(options))
+  const beforeTemporary = Number(walletBefore?.temporary ?? 0)
+  /** 解不了时的统一出口：不冒充成功，也不说成「插件坏了」。 */
+  const giveUp = (detail) => ({
+    kind: "captcha",
+    message: detail === undefined
+      ? CAPTCHA_MESSAGE
+      : `${CAPTCHA_MESSAGE}（自动识别没成功：${detail}）`,
+  })
+  /** 真实鼠标点一下「换一张」，换新题。点不动就返回 false。 */
+  const refresh = async () => {
+    const target = await readPage(send, handle.ws, nextId, REFRESH_CAPTCHA_SCRIPT)
+    if (target?.ok !== true) return false
+    await clickAt(send, handle.ws, nextId, sleep, target.x, target.y)
+    await sleep(1_200)
+    return true
+  }
+
+  for (let round = 0; round < Math.max(1, maxRounds); round += 1) {
+    if (now() >= deadline) return { kind: "failed", message: "处理验证码时超时了，请稍后重试或到控制台手动领取" }
+    const dialog = await readPage(send, handle.ws, nextId, CAPTCHA_DIALOG_SCRIPT)
+    if (dialog?.ok !== true) {
+      // 弹窗不在了：可能是上一轮其实成功了（钱包随后会变），交给上层回读钱包判断。
+      return giveUp(`没读到验证码弹窗（${dialog?.reason ?? "unknown"}）`)
+    }
+
+    const solved = await runSolve({
+      thumbImage: dialog.thumb,
+      masterImage: dialog.master,
+      timeoutMs: Math.max(5_000, Math.min(90_000, remaining(90_000))),
+      fetchImpl,
+    })
+    if (solved?.ok !== true) {
+      // 识图不可用（没配视觉模型 / 网关连不上 / 解析不出）：不重试，直接让用户手动领。
+      const reason = solved?.reason === "no-vision-model"
+        ? "magpie 没设置识图模型"
+        : solved?.reason === "no-gateway"
+          ? "连不上 magpie 网关"
+          : solved?.detail ?? solved?.reason ?? "unknown"
+      return giveUp(reason)
+    }
+
+    // 真实鼠标按顺序点 4 个格子（页面坐标 = 按 imageRect 缩放后的坐标）。
+    const pagePoints = cellsToPagePoints(solved.cells, dialog.imageRect)
+    if (pagePoints.length !== CAPTCHA_POINTS) return giveUp("格子坐标换算失败")
+    for (const point of pagePoints) {
+      await clickAt(send, handle.ws, nextId, sleep, point.x, point.y)
+      await sleep(240)
+    }
+    await sleep(320)
+
+    // 4 个都点完「确认领取」才可用；仍禁用说明页面没认这次点选。
+    const state = await readPage(send, handle.ws, nextId, CAPTCHA_DIALOG_SCRIPT)
+    const confirm = state?.confirm
+    if (!confirm || confirm.disabled === true) {
+      // 页面没认（可能点错格或没点够）：换一张再试，别把这次当成功。
+      if (await refresh()) continue
+      return giveUp("验证码没被页面接受（确认按钮仍不可用）")
+    }
+    await clickAt(send, handle.ws, nextId, sleep, confirm.x, confirm.y)
+
+    // 点完「确认领取」后页面自己发请求；用钱包确认到账（最多 ~15 秒）。
+    const confirmDeadline = now() + Math.max(2_000, Math.min(15_000, remaining(15_000)))
+    while (now() < confirmDeadline) {
+      const wallet = await Promise.resolve(
+        readWallet({
+          cookie,
+          site,
+          fetchImpl,
+          timeoutMs: Math.max(1_000, Math.min(10_000, remaining(10_000))),
+        }),
+      ).catch(() => undefined)
+      if (wallet?.ok) {
+        const delta = wallet.wallet.temporary - beforeTemporary
+        if (wallet.wallet.dailyClaimed || delta > 0) {
+          const credit = Math.round(Math.max(0, delta) * 100) / 100
+          return { kind: "claimed", credit: credit > 0 ? credit : 0, unit: "credit" }
+        }
+      }
+      await sleep(600)
+    }
+    // 这一轮没到账：读到的弹窗若还在，就再换一张（多轮）；不在就交给上层。
+    const after = await readPage(send, handle.ws, nextId, CAPTCHA_DIALOG_SCRIPT)
+    if (after?.ok === true && await refresh()) continue
+    return { kind: "failed", message: "验证码已提交但钱包没有变化，请稍后重试或到控制台手动领取" }
+  }
+  return giveUp(`连续 ${maxRounds} 轮没有通过验证码`)
+}
+
+/**
+ * 点一下弹窗里的「换一张」，换新题（判错时上游会换图）。
+ * 只读状态 + 一次真实鼠标点击；找不到按钮就返回 `{ok:false}`，由上层决定怎么办。
+ */
+export const REFRESH_CAPTCHA_SCRIPT = `(() => {
+  const el = [...document.querySelectorAll('button,[role=button]')]
+    .find((b) => (b.textContent || "").trim() === "换一张" && b.disabled !== true);
+  if (!el) return { ok: false };
+  const r = el.getBoundingClientRect();
+  return { ok: true, x: r.x + r.width / 2, y: r.y + r.height / 2 };
+})()`
 
 /**
  * 清理：关浏览器 → 等退出 → 兜底 kill → 删一次性 profile。
@@ -225,6 +442,8 @@ export async function claimDailyCreditInBrowser({
   sleep = defaultSleep,
   now = Date.now,
   consoleUrl = DAILY_CLAIM_CONSOLE_URL,
+  solve,
+  maxRounds = CAPTCHA_MAX_ROUNDS,
 } = {}) {
   const pairs = cookiePairs(credential?.session_cookie)
   if (pairs.length === 0) {
@@ -367,7 +586,12 @@ export async function claimDailyCreditInBrowser({
         (Array.isArray(captcha.dialogs) && captcha.dialogs.some((text) => CAPTCHA_TEXT_RX.test(text)))
         || (Number(captcha.bigImages) >= 1 && /验证/.test(String(captcha.body ?? "")))
       )) {
-        return { kind: "captcha", message: CAPTCHA_MESSAGE }
+        // 风控弹了点选验证码：能自动过就过，过不了就如实说「去控制台手动领」，
+        // 绝不把「点了但没领到」记成成功。
+        return await solveCaptchaInPage(handle, {
+          send, nextId, sleep, now, deadline, remaining, solve, maxRounds,
+          readWallet, cookie, site, fetchImpl, walletBefore: walletBefore.wallet,
+        })
       }
       await sleep(600)
     }

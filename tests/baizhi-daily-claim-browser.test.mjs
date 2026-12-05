@@ -37,7 +37,7 @@ function fakeHandle(profileDir) {
 }
 
 /** 假 CDP：按方法名回答，顺便把调用序列记下来。 */
-function fakeCdp({ pick, captcha, failOn } = {}) {
+function fakeCdp({ pick, captcha, dialog, failOn } = {}) {
   const calls = []
   const send = async (ws, id, method, params = {}) => {
     calls.push({ id, method, params })
@@ -49,6 +49,9 @@ function fakeCdp({ pick, captcha, failOn } = {}) {
       if (expression.includes("button,[role=button]")) {
         return { result: { value: pick ?? { found: false, candidates: [] } } }
       }
+      // 验证码弹窗的读取脚本（含「确认领取」）与「是不是要验证码」的特征脚本
+      // 都带 data:image，必须先按更专有的标记分流，否则两者会互相顶掉。
+      if (expression.includes("确认领取")) return { result: { value: dialog ?? { ok: false, reason: "images", count: 0 } } }
       if (expression.includes("data:image")) {
         return { result: { value: captcha ?? { body: "", dialogs: [], bigImages: 0 } } }
       }
@@ -256,9 +259,145 @@ test("页面弹图片验证码：给 captcha 而不是 failed", async () => {
     readWallet: fakeWallet([{ ok: true, wallet: { temporary: 0, dailyClaimed: false } }]),
     sleep: async () => {},
     now: tickingClock(),
+    // 这条只锁「检测到验证码时的分类」；识图能力由 baizhi-captcha-solve 单独锁。
+    solve: async () => ({ ok: false, reason: "no-vision-model" }),
   })
 
-  assert.deepEqual(result, { kind: "captcha", message: CAPTCHA_MESSAGE })
+  assert.equal(result.kind, "captcha")
+  assert.match(result.message, /手动领取/)
+  assert.equal(existsSync(profileDir), false)
+})
+
+test("验证码：识图认出 4 个格子 → 真实鼠标按顺序点 → 点确认 → 钱包变 ⇒ claimed", async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), "magpie-claim-captcha-solve-"))
+  const handle = fakeHandle(profileDir)
+  const dialog = {
+    ok: true,
+    thumb: "data:image/png;base64,THUMB",
+    master: "data:image/jpeg;base64,MASTER",
+    // 页面上的图比 challenge 大（实测 340 vs 300）—— 换算必须按这个矩形缩放。
+    imageRect: { left: 100, top: 200, width: 300, height: 300 },
+    confirm: { x: 400, y: 700, disabled: false },
+  }
+  const cdp = fakeCdp({
+    pick: foundButton,
+    captcha: { body: "请完成验证", dialogs: ["验证后领取积分"], bigImages: 1 },
+    dialog,
+  })
+  const solvedRequests = []
+  const solve = async (options) => {
+    solvedRequests.push(options)
+    return { ok: true, cells: [{ row: 0, col: 0 }, { row: 0, col: 2 }, { row: 2, col: 2 }, { row: 1, col: 1 }] }
+  }
+  // 领取前后各一次，然后确认到账
+  const readWallet = fakeWallet([
+    { ok: true, wallet: { temporary: 0, dailyClaimed: false } },
+    { ok: true, wallet: { temporary: 0, dailyClaimed: false } }, // 确认点之前还没变
+    { ok: true, wallet: { temporary: 100, dailyClaimed: true } }, // 确认后到账
+  ])
+
+  const result = await claimDailyCreditInBrowser({
+    credential: credential(),
+    site: BAIZHI,
+    browser: { name: "Edge", path: "C:\Edge\msedge.exe" },
+    openBrowser: async () => handle,
+    send: cdp.send,
+    readWallet,
+    sleep: async () => {},
+    now: tickingClock(),
+    solve,
+  })
+
+  assert.deepEqual({ kind: result.kind, credit: result.credit }, { kind: "claimed", credit: 100 })
+  // ① 识图拿到的是页面真实的两张图
+  assert.equal(solvedRequests.length, 1)
+  assert.equal(solvedRequests[0].thumbImage, "data:image/png;base64,THUMB")
+  assert.equal(solvedRequests[0].masterImage, "data:image/jpeg;base64,MASTER")
+
+  // ② 点的是「格子中心按 imageRect 缩放后的页面坐标」，不是 challenge 坐标
+  const pressed = cdp.calls
+    .filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed")
+    .map((call) => [call.params.x, call.params.y])
+  // 第一个是「每日领积分」按钮本身（foundButton 的中心 660,420）；后面 4 个是格子，最后是「确认领取」。
+  // 300/3=100 ⇒ 格子中心 50/150/250，加 left/top 100/200：
+  // (0,0)→(150,250) (0,2)→(350,250) (2,2)→(350,450) (1,1)→(250,350)
+  assert.deepEqual(pressed, [[660, 420], [150, 250], [350, 250], [350, 450], [250, 350], [400, 700]])
+
+  // ③ 全程只用 Input.*，绝不构造假事件
+  const evaluateScripts = cdp.calls
+    .filter((call) => call.method === "Runtime.evaluate")
+    .map((call) => String(call.params.expression))
+  assert.ok(evaluateScripts.every((script) => !/dispatchEvent|MouseEvent|PointerEvent|click\(\)/.test(script)))
+
+  // ④ 收尾照常清理
+  assert.equal(handle.state.closed, true)
+  assert.equal(existsSync(profileDir), false)
+})
+
+test("验证码：没有识图模型 ⇒ captcha（提示手动领取），绝不冒充成功", async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), "magpie-claim-captcha-novision-"))
+  const handle = fakeHandle(profileDir)
+  const cdp = fakeCdp({
+    pick: foundButton,
+    captcha: { body: "请完成验证", dialogs: ["验证后领取积分"], bigImages: 1 },
+    dialog: {
+      ok: true,
+      thumb: "data:image/png;base64,THUMB",
+      master: "data:image/jpeg;base64,MASTER",
+      imageRect: { left: 100, top: 200, width: 300, height: 300 },
+      confirm: { x: 400, y: 700, disabled: true },
+    },
+  })
+  const result = await claimDailyCreditInBrowser({
+    credential: credential(),
+    site: BAIZHI,
+    browser: { name: "Edge", path: "C:\Edge\msedge.exe" },
+    openBrowser: async () => handle,
+    send: cdp.send,
+    readWallet: fakeWallet([{ ok: true, wallet: { temporary: 0, dailyClaimed: false } }]),
+    sleep: async () => {},
+    now: tickingClock(),
+    solve: async () => ({ ok: false, reason: "no-vision-model" }),
+  })
+
+  assert.equal(result.kind, "captcha", "解不了必须是 captcha，不能是 claimed")
+  assert.match(result.message, /手动领取/)
+  assert.match(result.message, /识图模型/)
+  // 一次都没点格子（连确认也没点）
+  const pressed = cdp.calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed")
+  assert.equal(pressed.length, 1, "只点了「每日领积分」那一下，验证码格子一个都没点")
+  assert.equal(existsSync(profileDir), false)
+})
+
+test("验证码：识图回了看不懂的东西 ⇒ captcha，不硬猜坐标", async () => {
+  const profileDir = mkdtempSync(join(tmpdir(), "magpie-claim-captcha-unparsable-"))
+  const handle = fakeHandle(profileDir)
+  const cdp = fakeCdp({
+    pick: foundButton,
+    captcha: { body: "请完成验证", dialogs: ["验证后领取积分"], bigImages: 1 },
+    dialog: {
+      ok: true,
+      thumb: "data:image/png;base64,THUMB",
+      master: "data:image/jpeg;base64,MASTER",
+      imageRect: { left: 100, top: 200, width: 300, height: 300 },
+      confirm: { x: 400, y: 700, disabled: true },
+    },
+  })
+  const result = await claimDailyCreditInBrowser({
+    credential: credential(),
+    site: BAIZHI,
+    browser: { name: "Edge", path: "C:\Edge\msedge.exe" },
+    openBrowser: async () => handle,
+    send: cdp.send,
+    readWallet: fakeWallet([{ ok: true, wallet: { temporary: 0, dailyClaimed: false } }]),
+    sleep: async () => {},
+    now: tickingClock(),
+    solve: async () => ({ ok: false, reason: "unparsable", detail: "我看到了三只猫" }),
+  })
+  assert.equal(result.kind, "captcha")
+  assert.match(result.message, /手动领取/)
+  const pressed = cdp.calls.filter((call) => call.method === "Input.dispatchMouseEvent" && call.params.type === "mousePressed")
+  assert.equal(pressed.length, 1, "不识图就不点格子")
   assert.equal(existsSync(profileDir), false)
 })
 
