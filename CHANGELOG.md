@@ -3,6 +3,15 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.48 — 2026-12-06
+
+**修：百智云领取报文只带 `captcha_required`、没有 `claimed` 时被记成 `failed`（#13 收尾）**
+
+- 0.2.46 把 `claimed:false` 拆成了 captcha / 并发幂等已领取 / failed 三档，但漏了上游风控回落的另一种形态：报文里**根本没有 `claimed` 字段**，只有 `captcha_required: true`（可能带 `captcha` 对象）
+- 那种报文原先落到「没有明确的 claimed 布尔值（上游形态可能已变）」这一支 ⇒ 宿主记 `outcome:"failed"`。当天虽然还会重试，但卡片上看到的是一条无从下手的「形态可能已变」，而不是「去控制台手动领」
+- 现在 `claimed` 缺席时**先看是不是在要验证码**：`captcha_required === true` 或带 `captcha` 对象 ⇒ 如实报 `captcha`，与 `claimed:false` 那条路径同一句话、同一条指引；两个迹象都没有才维持原来的 `failed`
+- 只改了这一个判定分支 + 3 条离线单测，不动领取链的请求顺序、不动额度卡片
+
 ## 0.2.47 — 2026-11-24
 
 **新增（默认关闭）：无头浏览器领每日积分；顺修一次性 profile 删不干净**

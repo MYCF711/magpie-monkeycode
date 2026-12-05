@@ -409,6 +409,51 @@ test("每日积分 #13：checkin 把要图片验证码的领取如实报成 capt
   })
 })
 
+test("每日积分 #13：报文只有 captcha_required、根本没带 claimed ⇒ 仍然必须是 captcha，不能落到 failed", async () => {
+  const { fetchImpl, calls } = scriptedClaimFetch({
+    wallets: [{ dailyClaimed: false, temporaryCents: 0 }],
+    // 上游风控回落只下发要求验证，没有 claimed 字段：`claimed === undefined`
+    // 走到「没有明确的 claimed 布尔值」那一支会被记成 failed —— 那样宿主
+    // 虽然当天可以重试，但卡片上看到的是失败而不是「去控制台手动领」，
+    // 用户照着这条提示也找不到该做什么。要验证码就该如实报 captcha。
+    claimValue: { captcha_required: true, captcha: { id: "captcha-4", width: 300, height: 150 } },
+  })
+  const result = await claimDailyCredit(sessionCredential(), BAIZHI, { fetchImpl })
+  assert.deepEqual(result, {
+    kind: "captcha",
+    message: "上游要求图片验证码，请到 https://baizhi.cloud/console 手动领取每日积分",
+  }, "没有 claimed 字段但上游明确要求验证码 ⇒ captcha")
+  assert.deepEqual(calls, [
+    `GET ${BAIZHI.walletBalancePath}`,
+    "POST /api/v1/public/captcha/challenge",
+    "POST /api/v1/public/captcha/redeem",
+    `POST ${DAILY_CREDIT_PATH}`,
+  ], "要验证码时既不复读钱包，也不重发领取")
+})
+
+test("每日积分 #13：报文只有 captcha_required（连 captcha 对象都没有）⇒ captcha", async () => {
+  const { fetchImpl } = scriptedClaimFetch({
+    wallets: [{ dailyClaimed: false, temporaryCents: 0 }],
+    claimValue: { captcha_required: true, amount_credit_cents: 0 },
+  })
+  const result = await claimDailyCredit(sessionCredential(), BAIZHI, { fetchImpl })
+  assert.equal(result.kind, "captcha")
+  assert.match(result.message, /图片验证码.*baizhi\.cloud\/console/)
+})
+
+test("每日积分 #13：没有 claimed 但没有 captcha 迹象 ⇒ 仍如实报 failed（不假装要验证码）", async () => {
+  const { fetchImpl, calls } = scriptedClaimFetch({
+    wallets: [{ dailyClaimed: false, temporaryCents: 0 }],
+    claimValue: { amount_credit_cents: 0, expires_at: "0001-01-01T00:00:00Z" },
+  })
+  const result = await claimDailyCredit(sessionCredential(), BAIZHI, { fetchImpl })
+  assert.deepEqual(result, {
+    kind: "failed",
+    message: "领取每日积分的响应里没有明确的 claimed 布尔值（上游形态可能已变）",
+  })
+  assert.equal(calls.filter((call) => call === `GET ${BAIZHI.walletBalancePath}`).length, 1, "报文形态不明时不复读钱包")
+})
+
 test("每日积分：领取前钱包失败则 failed 且 0 POST", async () => {
   const plugin = await makeBaizhiPlugin()({ client: {} })
   await withFetch(
