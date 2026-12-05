@@ -3,6 +3,26 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与规矩见 [UPDATING.md](./UPDATING.md)。
 
+## 0.2.50 — 2026-12-06
+
+**修：浏览器登录连错 CDP 目标、CDP 断开后永久挂起（采纳 #11 的两处修复）**
+
+来源：[@Gotya-OFFCIAL](https://github.com/Gotya-OFFCIAL) 的 PR #11。该 PR 的基线是 0.2.44，
+候选排序那部分与 0.2.46 已做的 `rankBrowserCandidates` 是两套实现，因此没有整体合并；
+下面两处是 0.2.49 上仍然存在的真 bug，按其思路单独摘出、适配当前 main 落地。
+
+- **按登录 URL 的 origin 选 CDP page target**（`selectPageTarget`）：原先直接取 `/json/list`
+  首项。夸克这类浏览器会把自己的内部页（`uccd://…`）插在首位，插件于是连上一个与登录无关
+  的页面，读不到会话 cookie —— 这条登录路对装了夸克的用户等于不存在。现已改成优先同源
+  target，找不到才退回首项；`fallback:false` 供断开诊断如实回答「同源 target 还在不在」
+- **`cdpSend` 补齐 close / error / 超时三条结算路径**：原先只挂 `message` 监听，WebSocket
+  一断 Promise 就永远挂着，上层每轮 `await` 它，整条登录流程停在原地直到 4 分钟超时才报
+  「登录超时」—— 用户看到的是「窗口开着但什么都没发生」。同样补进 `connectWebSocket`
+  （握手只来 close 也不再来得及报错），且握手失败会回收子进程与一次性 profile
+- ⚠ `cdpSend` 仍保持 `export`：`daily-claim-browser.mjs` 直接 import 它，改成私有是加载期
+  `SyntaxError`，不是运行时才炸
+- 新增 14 条离线单测（假 WebSocket，不启动真实浏览器、不读真实账号缓存）
+
 ## 0.2.49 — 2026-12-06
 
 **修：百智云每日积分自动领取恢复（#13 的最后一层 —— 点选图片验证码）**

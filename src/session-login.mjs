@@ -22,7 +22,7 @@ import { createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { browserLossMessage, cdpEndpointAlive, controlledBrowserArgs, findBrowser } from "./browser-login.mjs"
+import { browserLossMessage, cdpEndpointAlive, controlledBrowserArgs, findBrowser, selectPageTarget } from "./browser-login.mjs"
 
 /** 默认等用户登录的上限（毫秒）。 */
 export const BROWSER_LOGIN_TIMEOUT_MS = 240_000
@@ -47,8 +47,84 @@ async function getJson(url, timeoutMs = 1_500) {
   return response.json()
 }
 
-export function cdpSend(ws, id, method, params = {}) {
+/**
+ * 建一条到 CDP page target 的 WebSocket。
+ *
+ * 握手也要有 settle 语义：只挂 `open` / `error` 时，「只来 close 不来 error」
+ * （浏览器回收目标时的常见形态）和「构造器同步抛错」都会让登录流程永久挂住。
+ *
+ * @param {string} pageWsUrl
+ * @param {{timeoutMs?:number, create?:(url:string)=>WebSocket}} [o]
+ * @returns {Promise<WebSocket>}
+ */
+export function connectWebSocket(pageWsUrl, { timeoutMs = 10_000, create = (url) => new WebSocket(url) } = {}) {
   return new Promise((resolve, reject) => {
+    let ws
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      ws?.removeEventListener("open", onOpen)
+      ws?.removeEventListener("close", onClose)
+      ws?.removeEventListener("error", onError)
+    }
+    const finish = (callback, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback(value)
+    }
+    const fail = (error) => {
+      finish(reject, error)
+      try { ws?.close() } catch {}
+    }
+    const onOpen = () => finish(resolve, ws)
+    const onClose = () => fail(new Error("CDP WebSocket 握手期间关闭"))
+    const onError = () => fail(new Error("CDP WebSocket 连不上"))
+    const timer = setTimeout(() => fail(new Error("CDP WebSocket 握手超时")), timeoutMs)
+    try {
+      ws = create(pageWsUrl)
+      ws.addEventListener("open", onOpen)
+      ws.addEventListener("close", onClose)
+      ws.addEventListener("error", onError)
+    } catch (error) {
+      fail(error)
+    }
+  })
+}
+
+/**
+ * 发一条 CDP 命令等它的响应。
+ *
+ * ⚠ 必须管住 close / error / 超时：只挂 `message` 监听时，WebSocket 一断
+ * （夸克等浏览器会把 page target 回收掉）这个 Promise 就**永远挂着** ——
+ * 上层每轮都 `await` 它，于是整条登录流程停在原地，直到 4 分钟超时才报
+ * 「登录超时：浏览器窗口里还没有完成登录」，把用户引向完全错误的方向。
+ *
+ * `daily-claim-browser.mjs` 直接 import 这个函数，所以**必须保持 export**
+ * （去掉 export 是加载期 SyntaxError，不是运行时才炸）。
+ *
+ * @param {WebSocket} ws
+ * @param {number} id CDP 消息 id
+ * @param {string} method 例如 `Network.getAllCookies`
+ * @param {object} [params]
+ * @param {number} [timeoutMs]
+ * @returns {Promise<any>} CDP 的 `result`
+ */
+export function cdpSend(ws, id, method, params = {}, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      ws.removeEventListener("message", onMessage)
+      ws.removeEventListener("close", onClose)
+      ws.removeEventListener("error", onError)
+    }
+    const finish = (callback, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback(value)
+    }
     const onMessage = (event) => {
       let message
       try {
@@ -57,26 +133,31 @@ export function cdpSend(ws, id, method, params = {}) {
         return
       }
       if (message.id !== id) return
-      ws.removeEventListener("message", onMessage)
-      if (message.error) reject(new Error(message.error.message || "CDP error"))
-      else resolve(message.result)
+      if (message.error) finish(reject, new Error(message.error.message || "CDP error"))
+      else finish(resolve, message.result)
     }
+    const onClose = () => finish(reject, new Error(`CDP WebSocket 已关闭（${method}）`))
+    const onError = () => finish(reject, new Error(`CDP WebSocket 错误（${method}）`))
+    const timer = setTimeout(() => finish(reject, new Error(`CDP 命令超时（${method}）`)), timeoutMs)
     ws.addEventListener("message", onMessage)
-    ws.send(JSON.stringify({ id, method, params }))
+    ws.addEventListener("close", onClose)
+    ws.addEventListener("error", onError)
+    try {
+      ws.send(JSON.stringify({ id, method, params }))
+    } catch (error) {
+      finish(reject, error)
+    }
   })
 }
 
 async function cdpCookies(pageWsUrl) {
-  const ws = new WebSocket(pageWsUrl)
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true })
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
-  })
+  let ws
   try {
+    ws = await connectWebSocket(pageWsUrl)
     return await cookiesOn(ws)
   } finally {
     try {
-      ws.close()
+      ws?.close()
     } catch {}
   }
 }
@@ -131,15 +212,25 @@ export function profileDirFor(name) {
 /**
  * 起一个受控浏览器并连上它的页面。
  *
+ * `spawnImpl` 只是给单测注入假子进程用的（默认 `spawn`，生产行为不变）——
+ * 「握手失败要回收子进程与临时 profile」这条只有能拿到假 child 才验得了，
+ * 真起一个浏览器既慢又会在用户桌面上弹窗。
+ *
  * @returns {Promise<{ ws: WebSocket, close: () => void, profileDir: string, persistent: boolean }>}
  */
-export async function openControlledBrowser({ url = "about:blank", profileDir, headless = false, browser = findBrowser() } = {}) {
+export async function openControlledBrowser({
+  url = "about:blank",
+  profileDir,
+  headless = false,
+  browser = findBrowser(),
+  spawnImpl = spawn,
+} = {}) {
   if (!browser?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / 国产 Chromium 都行）")
   const persistent = profileDir !== undefined
   const profile = persistent ? profileDir : mkdtempSync(join(tmpdir(), "magpie-session-login-"))
   if (persistent) mkdirSync(profile, { recursive: true })
   const port = await freePort()
-  const child = spawn(browser.path, controlledBrowserArgs({ port, profileDir: profile, headless, url }), {
+  const child = spawnImpl(browser.path, controlledBrowserArgs({ port, profileDir: profile, headless, url }), {
     stdio: "ignore",
     windowsHide: headless,
   })
@@ -162,18 +253,24 @@ export async function openControlledBrowser({ url = "about:blank", profileDir, h
     await new Promise((resolve) => setTimeout(resolve, 300))
     try {
       const pages = await getJson(`http://127.0.0.1:${port}/json/list`)
-      pageWs = pages.find((page) => page.type === "page" && page.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
+      // 必须按登录 URL 的 origin 选目标：夸克等浏览器会把内部页插到 `/json/list`
+      // 首位，并随后回收登录 page target（issue #7）。直接取首项等于连错页面。
+      pageWs = selectPageTarget(pages, url)?.webSocketDebuggerUrl ?? ""
     } catch {}
   }
   if (pageWs.length === 0) {
     close()
     throw new Error("受控浏览器没有打开调试端口（浏览器可能吞掉了 --remote-debugging-port）")
   }
-  const ws = new WebSocket(pageWs)
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true })
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
-  })
+  let ws
+  try {
+    ws = await connectWebSocket(pageWs)
+  } catch (error) {
+    // 握手失败（含 close-only / 构造器抛错 / 超时）也必须回收子进程与临时 profile，
+    // 否则失败一次就在系统里留一个浏览器进程加一个临时目录。
+    close()
+    throw error
+  }
   // 启动参数里的 URL 不一定被采纳（尤其 headless）：连上后显式导航一次，
   // 免得用户对着 about:blank 不知道该干什么。
   if (url !== "about:blank") {
@@ -336,4 +433,4 @@ export async function startBrowserLogin({
   }
 }
 
-export const _internal = { cdpCookies, freePort, sessionCookieOf, cookiesOn }
+export const _internal = { cdpCookies, cdpSend, connectWebSocket, freePort, sessionCookieOf, cookiesOn }

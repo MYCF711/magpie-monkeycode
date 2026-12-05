@@ -351,6 +351,49 @@ async function getJson(url, timeoutMs = 5000) {
 }
 
 /**
+ * 从 `/json/list` 里挑出要连的那一个 page target。
+ *
+ * 为什么不能直接取首项：夸克这类浏览器会把自己的内部页（`uccd://…`）插到
+ * `/json/list` 首位，并随后回收掉登录 page target —— 于是插件连上一个跟登录
+ * 无关的页面，读不到 cookie，最后把「目标被浏览器回收」误报成「用户关了窗口」
+ * （issue #7 的真实现象）。
+ *
+ * 选法：优先 URL origin 与登录页一致的那个 page；`about:blank` 起始时优先
+ * `about:blank`。找不到同源 target 时才按 `fallback` 退回首个候选。
+ *
+ * `fallback: false` 是给断开诊断用的 —— 那时必须如实回答「同源 target 还在不在」，
+ * 不能拿一个内部页替它兜底，否则 `target-gone` 会被伪装成 `detached`。
+ *
+ * @param {{id?:string, type?:string, url?:string, webSocketDebuggerUrl?:string}[]} pages `/json/list` 的原样数组
+ * @param {string} url 登录页地址
+ * @param {{fallback?:boolean}} [o]
+ * @returns {{id?:string, type?:string, url?:string, webSocketDebuggerUrl?:string}|undefined}
+ */
+export function selectPageTarget(pages, url, { fallback = true } = {}) {
+  const candidates = (pages ?? []).filter((p) => p?.type === "page" && p.webSocketDebuggerUrl)
+  if (url === "about:blank") {
+    const match = candidates.find((p) => p.url === "about:blank")
+    return match ?? (fallback ? candidates[0] : undefined)
+  }
+  let origin = ""
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") origin = parsed.origin
+  } catch {}
+  if (origin) {
+    const match = candidates.find((p) => {
+      try {
+        return new URL(p.url).origin === origin
+      } catch {
+        return false
+      }
+    })
+    if (match) return match
+  }
+  return fallback ? candidates[0] : undefined
+}
+
+/**
  * CDP 调试端口是否还活着（窗口是否真的是被用户关掉的判据之一）。
  *
  * 目标被浏览器自己回收时，WS 会断，但浏览器进程和调试端口都还在 ——
@@ -386,33 +429,111 @@ export function browserLossMessage({ endpointAlive = false, browser } = {}) {
   return "受控浏览器窗口被关掉了（或被系统拦下没能启动）"
 }
 
-function cdpSend(ws, id, method, params = {}) {
+/**
+ * 发一条 CDP 命令等它的响应。
+ *
+ * ⚠ 必须管住 close / error / 超时：只挂 `message` 监听时，WebSocket 一断
+ * （夸克等浏览器会回收 page target）这个 Promise 就**永远挂着**，整条登录流程
+ * 停在原地等满 4 分钟才报「登录超时」—— 用户看到的是「窗口开着但什么都没发生」。
+ * 四个 settle 路径互斥：先到的那一个清掉定时器与全部监听器，后到的丢弃。
+ *
+ * @param {WebSocket} ws
+ * @param {number} id CDP 消息 id
+ * @param {string} method 例如 `Network.getAllCookies`
+ * @param {object} [params]
+ * @param {number} [timeoutMs]
+ * @returns {Promise<any>} CDP 的 `result`
+ */
+function cdpSend(ws, id, method, params = {}, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      ws.removeEventListener("message", onMessage)
+      ws.removeEventListener("close", onClose)
+      ws.removeEventListener("error", onError)
+    }
+    const finish = (callback, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback(value)
+    }
     const onMessage = (event) => {
       let msg
       try { msg = JSON.parse(String(event.data)) } catch { return }
       if (msg.id !== id) return
-      ws.removeEventListener("message", onMessage)
-      if (msg.error) reject(new Error(msg.error.message || "CDP error"))
-      else resolve(msg.result)
+      if (msg.error) finish(reject, new Error(msg.error.message || "CDP error"))
+      else finish(resolve, msg.result)
     }
+    const onClose = () => finish(reject, new Error(`CDP WebSocket 已关闭（${method}）`))
+    const onError = () => finish(reject, new Error(`CDP WebSocket 错误（${method}）`))
+    const timer = setTimeout(() => finish(reject, new Error(`CDP 命令超时（${method}）`)), timeoutMs)
     ws.addEventListener("message", onMessage)
-    ws.send(JSON.stringify({ id, method, params }))
+    ws.addEventListener("close", onClose)
+    ws.addEventListener("error", onError)
+    try {
+      ws.send(JSON.stringify({ id, method, params }))
+    } catch (error) {
+      finish(reject, error)
+    }
+  })
+}
+
+/**
+ * 建一条到 CDP page target 的 WebSocket。
+ *
+ * 握手也要有 settle 语义：只挂 `open` / `error` 时，「只来 close 不来 error」
+ * （浏览器回收目标时的常见形态）和「构造器同步抛错」都会让登录流程永久挂住。
+ *
+ * @param {string} pageWsUrl
+ * @param {{timeoutMs?:number, create?:(url:string)=>WebSocket}} [o]
+ * @returns {Promise<WebSocket>}
+ */
+export function connectWebSocket(pageWsUrl, { timeoutMs = 10_000, create = (url) => new WebSocket(url) } = {}) {
+  return new Promise((resolve, reject) => {
+    let ws
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      ws?.removeEventListener("open", onOpen)
+      ws?.removeEventListener("close", onClose)
+      ws?.removeEventListener("error", onError)
+    }
+    const finish = (callback, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback(value)
+    }
+    const fail = (error) => {
+      finish(reject, error)
+      try { ws?.close() } catch {}
+    }
+    const onOpen = () => finish(resolve, ws)
+    const onClose = () => fail(new Error("CDP WebSocket 握手期间关闭"))
+    const onError = () => fail(new Error("CDP WebSocket 连不上"))
+    const timer = setTimeout(() => fail(new Error("CDP WebSocket 握手超时")), timeoutMs)
+    try {
+      ws = create(pageWsUrl)
+      ws.addEventListener("open", onOpen)
+      ws.addEventListener("close", onClose)
+      ws.addEventListener("error", onError)
+    } catch (error) {
+      fail(error)
+    }
   })
 }
 
 async function cdpCookies(pageWsUrl) {
-  const ws = new WebSocket(pageWsUrl)
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true })
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
-  })
+  let ws
   try {
+    ws = await connectWebSocket(pageWsUrl)
     await cdpSend(ws, 1, "Network.enable")
     const result = await cdpSend(ws, 2, "Network.getAllCookies")
     return result?.cookies ?? []
   } finally {
-    try { ws.close() } catch {}
+    try { ws?.close() } catch {}
   }
 }
 
@@ -470,7 +591,8 @@ export async function chromiumLogin({ browser, url, cookieNames = [], timeoutMs 
       if (signal?.aborted) throw new Error("登录已取消")
       try {
         const pages = await getJson(`http://127.0.0.1:${port}/json/list`, 1000)
-        pageWs = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
+        // 按登录 URL 的 origin 选目标：首位可能是浏览器的内部页（夸克 / UC，issue #7）。
+        pageWs = selectPageTarget(pages, url)?.webSocketDebuggerUrl ?? ""
         if (pageWs) break
       } catch {}
       await new Promise((r) => setTimeout(r, 300))
@@ -491,4 +613,4 @@ export async function chromiumLogin({ browser, url, cookieNames = [], timeoutMs 
   }
 }
 
-export const _internal = { WIN_EXES, freePort, cdpCookies }
+export const _internal = { WIN_EXES, freePort, cdpCookies, cdpSend, connectWebSocket }
