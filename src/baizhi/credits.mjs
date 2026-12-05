@@ -94,9 +94,11 @@ function needsCaptcha(value) {
  * ③ 上游只是没发积分 —— 这是失败。报成「已领取」会让宿主当天不再重试，
  *    额度卡片也永远不出「每日积分」行（`readUsage` 只在 temporary > 0 时建这个窗口）。
  */
+const CAPTCHA_CLAIM_MESSAGE = "上游要求图片验证码，请到 https://baizhi.cloud/console 手动领取每日积分"
+
 async function classifyUnclaimedClaim({ value, walletBefore, cookie, site, fetchImpl, timeoutMs }) {
   if (needsCaptcha(value)) {
-    return { kind: "captcha", message: "上游要求图片验证码，请到 https://baizhi.cloud/console 手动领取每日积分" }
+    return { kind: "captcha", message: CAPTCHA_CLAIM_MESSAGE }
   }
   const walletAfter = await fetchWallet(cookie, site, { fetchImpl, timeoutMs })
   if (walletAfter.ok
@@ -219,6 +221,12 @@ async function claimDailyCreditHttp(cookie, site, { fetchImpl = fetch, timeoutMs
       })
     }
     if (claimed !== true) {
+      // `claimed` 缺席时先看是不是风控在要验证码：上游回落的报文可能只有
+      // `captcha_required` / `captcha`，没有 `claimed`。这种也要如实报 captcha，
+      // 不能落到「形态可能已变」的 failed —— 那样用户看到的是一条无从下手的失败。
+      if (needsCaptcha(claimEnvelope.value)) {
+        return { kind: "captcha", message: CAPTCHA_CLAIM_MESSAGE }
+      }
       return { kind: "failed", message: "领取每日积分的响应里没有明确的 claimed 布尔值（上游形态可能已变）" }
     }
 
