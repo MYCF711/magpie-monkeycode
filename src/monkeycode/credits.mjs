@@ -312,6 +312,55 @@ export async function fetchCheckinStatus(cookie, site, { fetchImpl = fetch, time
   return { todayCheckedIn: unwrapped.value.checked_in === true }
 }
 
+/**
+ * 读「今天的签到奖励到底给了多少」。
+ *
+ * 为什么必须单独读：签到接口只回 `{checked_in:true}`，**不给金额**。而插件第二次
+ * 调用走的是 `already-claimed` 分支，那条路以前直接说「今天已经签到过了」，
+ * 卡片上就没有数字 —— 但流水里明明躺着一条 `kind=checkin`。
+ * 用户看到的是「国际站 +100、国内站什么都没有」，误以为国内站不给积分。
+ *
+ * 2026-12-09 实测（翻完两站全部流水）：
+ *   国内站 17 条、国际站 12 条，每条 `amount=100000`（千分之一积分）= 100 积分，
+ *   remark 分别是「每日签到奖励 100 积分」/「Daily check-in reward: 100 credits」。
+ *
+ * ⚠ 流水接口**每页只给 10 条**（page_size 传 50/200 都一样，2026-12-09 实测），
+ * 所以必须翻页；翻到「已经早于今天」就停，不做无上限的翻页。
+ *
+ * @returns {Promise<number|undefined>} 今天的签到积分；没签到 / 读不到 → undefined
+ */
+export async function fetchTodayCheckinCredit(cookie, site, { fetchImpl = fetch, timeoutMs = 10_000, now = new Date(), maxPages = 40 } = {}) {
+  const normalized = normalizeCookie(cookie, site.sessionCookie)
+  if (normalized === undefined) return undefined
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000
+  for (let page = 1; page <= maxPages; page += 1) {
+    const response = await platformRequest(
+      normalized,
+      `${site.platformBaseUrl}/api/v1/users/wallet/transaction?page=${page}&page_size=50`,
+      { method: "GET", fetchImpl, timeoutMs },
+    )
+    if (!response.ok) return undefined
+    const unwrapped = unwrapEnvelope(response.data)
+    if (!unwrapped.ok) return undefined
+    const transactions = Array.isArray(unwrapped.value?.transactions) ? unwrapped.value.transactions : []
+    if (transactions.length === 0) return undefined
+    let oldest = Number.POSITIVE_INFINITY
+    for (const transaction of transactions) {
+      const at = Number(transaction?.created_at)
+      if (Number.isFinite(at) && at < oldest) oldest = at
+      if (transaction?.kind !== "checkin") continue
+      if (!Number.isFinite(at) || at < dayStart) return undefined
+      const amount = Number(transaction?.amount)
+      // amount 的单位是千分之一积分（100000 = 100 积分）。
+      if (Number.isFinite(amount) && amount > 0) return Math.round(amount) / 1000
+    }
+    // 这一页最老的记录已经早于今天 ⇒ 今天不会有签到流水了。
+    if (oldest < dayStart) return undefined
+    if (unwrapped.value?.page?.has_next_page === false) return undefined
+  }
+  return undefined
+}
+
 // ── PoW 验证题 ────────────────────────────────────────────────────────
 
 /** FNV-1a 32 位。 */
@@ -464,7 +513,14 @@ export async function claimCheckin(credential, site, options = {}) {
   try {
     const status = await fetchCheckinStatus(cookie, site, { fetchImpl, timeoutMs })
     if (status !== null && status.todayCheckedIn) {
-      return { kind: "already-claimed", message: "今天已经签到过了" }
+      // 已经签过：把**今天实际到账的**积分读出来，别只说一句「签过了」。
+      // 读不到（流水被清 / 今天其实是别的途径签的）就维持旧文案，不编数字。
+      const credit = await fetchTodayCheckinCredit(cookie, site, { fetchImpl, timeoutMs }).catch(() => undefined)
+      return {
+        kind: "already-claimed",
+        ...(credit === undefined ? {} : { credit, unit: "credit" }),
+        message: credit === undefined ? "今天已经签到过了" : `今天已经签到过了（+${credit} 积分）`,
+      }
     }
     const walletBefore = await fetchWallet(cookie, site, { fetchImpl, timeoutMs })
 

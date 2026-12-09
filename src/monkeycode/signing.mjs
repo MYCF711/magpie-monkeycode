@@ -62,6 +62,11 @@ export function signingPrompt(payload) {
   }
 
   const instructions = body.instructions
+  // ⚠ OpenAI Responses 的 `instructions` **是字符串**（`{"instructions":"You are…"}`），
+  // 早先这里只认数组，字符串被跳过 ⇒ prompt 落到空串 ⇒ 签名对不上 ⇒ 网关
+  // `403 invalid ohmyagent request`。2026-12-09 实测：同一条 Responses 模型，
+  // 直连带字符串 instructions 签名回 200，经插件（补的也是字符串）回 403。
+  if (typeof instructions === "string" && instructions.length > 0) return instructions
   if (Array.isArray(instructions)) {
     const parts = instructions
       .map((block) => firstTextOfContent(block) ?? textOfBlock(block) ?? "")

@@ -1239,16 +1239,31 @@ const MONKEYCODE_FACTORIES = [
 ]
 
 const UPGRADE_NAMES = {
-  "monkeycode-basic-glm-5-3-flash": "GLM-5.3-Flash · 每日额度",
-  "monkeycode-basic-deepseek-flash": "DeepSeek-Flash · 每日额度",
-  "qwen3-6-plus": "Qwen3.6-Plus · 积分",
+  "monkeycode-basic-glm-5-3-flash": "GLM-5.3-Flash",
+  "monkeycode-basic-deepseek-flash": "DeepSeek-V4.1-Flash",
+  "qwen3-6-plus": "Qwen3.6-Plus",
+}
+
+/** 打开 MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1 时，pro 条目也列出来并标注。 */
+const UPGRADE_NAMES_ALL_TIERS = {
+  "monkeycode-basic-glm-5-3-flash": "GLM-5.3-Flash",
+  "monkeycode-pro-hy3": "HY3（需 Pro 档）",
+  "monkeycode-basic-deepseek-flash": "DeepSeek-V4.1-Flash",
+  "qwen3-6-plus": "Qwen3.6-Plus",
+}
+
+/** 档位过滤开关打开时的旧语义：pro 被档位砍掉、同 base 的积分孪生被隐藏 ⇒ 5 条剩 3 条。 */
+const UPGRADE_NAMES_NARROWED = {
+  "monkeycode-basic-glm-5-3-flash": "GLM-5.3-Flash",
+  "monkeycode-basic-deepseek-flash": "DeepSeek-V4.1-Flash",
+  "qwen3-6-plus": "Qwen3.6-Plus",
 }
 
 const BUILTIN_NAMES = {
-  "deepseek-flash": "DeepSeek-Flash · 积分",
-  "deepseek-v4-flash": "DeepSeek-V4-Flash · 积分",
-  "deepseek-v4-pro": "DeepSeek-V4-Pro · 积分",
-  "glm-5": "GLM-5 · 积分",
+  "deepseek-flash": "DeepSeek-V4.1-Flash",
+  "deepseek-v4-flash": "DeepSeek-V4-Flash",
+  "deepseek-v4-pro": "DeepSeek-V4-Pro",
+  "glm-5": "GLM-5",
 }
 
 /** 旧宿主持久化的 13 条，再加一条当前目录里从未有过的 stale。 */
@@ -1325,11 +1340,15 @@ async function withCatalogFixture(siteId, models, fn) {
   const dir = mkdtempSync(join(tmpdir(), `magpie-${siteId}-upgrade-`))
   const previousCache = process.env.MAGPIE_MONKEYCODE_CACHE_DIR
   const previousTwinOptOut = process.env.MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS
+  const previousTierFilter = process.env.MAGPIE_MONKEYCODE_TIER_FILTER
+  const previousShowAll = process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS
   try {
     assert.equal(process.env.HOME, FAKE_HOME, "测试不得切到真实 HOME")
     assert.equal(process.env.USERPROFILE, FAKE_HOME, "测试不得切到真实 USERPROFILE")
     process.env.MAGPIE_MONKEYCODE_CACHE_DIR = dir
     delete process.env.MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS
+    delete process.env.MAGPIE_MONKEYCODE_TIER_FILTER
+    delete process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS
     if (models !== undefined) {
       writeFileSync(
         join(dir, `monkeycode-models-${siteId}.json`),
@@ -1342,9 +1361,15 @@ async function withCatalogFixture(siteId, models, fn) {
     else process.env.MAGPIE_MONKEYCODE_CACHE_DIR = previousCache
     if (previousTwinOptOut === undefined) delete process.env.MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS
     else process.env.MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS = previousTwinOptOut
+    if (previousTierFilter === undefined) delete process.env.MAGPIE_MONKEYCODE_TIER_FILTER
+    else process.env.MAGPIE_MONKEYCODE_TIER_FILTER = previousTierFilter
+    if (previousShowAll === undefined) delete process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS
+    else process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS = previousShowAll
     rmSync(dir, { recursive: true, force: true })
     assert.equal(process.env.MAGPIE_MONKEYCODE_CACHE_DIR, previousCache, "必须恢复 catalog cache env")
     assert.equal(process.env.MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS, previousTwinOptOut, "必须恢复积分孪生逃生阀")
+    assert.equal(process.env.MAGPIE_MONKEYCODE_TIER_FILTER, previousTierFilter, "必须恢复档位过滤开关")
+    assert.equal(process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS, previousShowAll, "必须恢复全量开关")
     assert.equal(process.env.HOME, FAKE_HOME, "HOME 不得被目录测试改动")
     assert.equal(process.env.USERPROFILE, FAKE_HOME, "USERPROFILE 不得被目录测试改动")
   }
@@ -1374,9 +1399,23 @@ async function assertAuthoritativeReplacement(factory, siteId, expectedNames) {
 }
 
 for (const [siteId, factory] of MONKEYCODE_FACTORIES) {
-  test(`目录升级 ${siteId}：缓存 5→3，config 与 provider.models 都整体替换旧 13+stale`, async () => {
+  test(`目录升级 ${siteId}：默认只列这个号能调的 4 条，config 与 provider.models 都整体替换旧 13+stale`, async () => {
     await withCatalogFixture(siteId, legacyCatalogModels(), async () => {
       await assertAuthoritativeReplacement(factory, siteId, UPGRADE_NAMES)
+    })
+  })
+
+  test(`目录升级 ${siteId}：SHOW_ALL_TIERS=1 时 5 条全列（pro 标「需 Pro 档」）`, async () => {
+    await withCatalogFixture(siteId, legacyCatalogModels(), async () => {
+      process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS = "1"
+      await assertAuthoritativeReplacement(factory, siteId, UPGRADE_NAMES_ALL_TIERS)
+    })
+  })
+
+  test(`目录升级 ${siteId}：MAGPIE_MONKEYCODE_TIER_FILTER=1 时回到最旧的语义（5→3）`, async () => {
+    await withCatalogFixture(siteId, legacyCatalogModels(), async () => {
+      process.env.MAGPIE_MONKEYCODE_TIER_FILTER = "1"
+      await assertAuthoritativeReplacement(factory, siteId, UPGRADE_NAMES_NARROWED)
     })
   })
 
