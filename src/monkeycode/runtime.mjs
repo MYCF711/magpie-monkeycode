@@ -31,7 +31,7 @@ import { readDesktopBaizhiSession, readDesktopMonkeyCodeSession } from "./deskto
 // 账号库读盘只有一份实现（前缀判据 / 坏库 → ok:false 都在里面），见 provision.mjs。
 import { readProvisionedAccounts } from "./provision.mjs"
 import { loginWithPassword } from "./password-login.mjs"
-import { filterByTier, KNOWN_CONTEXT, isStale, prettyModelName, readCatalog, refreshCatalog, warmCatalog } from "./catalog.mjs"
+import { filterByTier, hideCreditTwins, isStale, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
 // 百智云的两件，只用于回答「窗口里读到的那枚 cookie 算不算登录完成」：
 // BAIZHI 给出控制台的 profile 端点与 cookie 名，fetchProfile 是那个只读查询本身。
 // 它们不碰百智云的推理链路，也不参与国际站的任何判断（国际站不认百智云 SSO）。
@@ -148,6 +148,22 @@ const SDK = "@ai-sdk/anthropic"
 const MAX_OUTPUT = 64_000
 
 /**
+ * 协议 → 宿主该用的 SDK 包名。**model.api.npm 决定请求路径**（magpie 按 SDK 拼 URL）：
+ *   @ai-sdk/anthropic        → `<url>/messages`
+ *   @ai-sdk/openai           → `<url>/responses`
+ *   @ai-sdk/openai-compatible→ `<url>/chat/completions`
+ *
+ * 2026-12-09 实测：MonkeyCode 网关这三个端点**全部 200**（国际站 basic 账号，
+ * `monkeycode-basic/qwen3.8-flash` 走 /responses 与 /chat/completions 都能出字），
+ * 所以「平台列了 Responses 模型、插件却看不见」纯粹是插件自己过滤掉的，不是上游不支持。
+ */
+const SDK_BY_PROTOCOL = Object.freeze({
+  anthropic: SDK,
+  openai_responses: "@ai-sdk/openai",
+  openai_chat: "@ai-sdk/openai-compatible",
+})
+
+/**
  * 模型目录：**优先用平台下发的缓存**，没有才用内置快照。
  *
  * 缓存由登录后的后台刷新写入（见 auth.usage 与 signInWithSso）—— 这里只读文件，
@@ -161,18 +177,69 @@ function configModels(site) {
     // 平台目录给的就是「这个账号能调什么」（按权限 / 订阅过滤过的）。
     // 落盘时按订阅档位收窄过，这里再按同一条规则筛一遍（幂等）：老缓存没存 tier
     // 就原样列出，不会因为某次刷新没带档位而把 pro / ultra 放回来。
+    //
+    // ⚠ 0.2.51 起 `filterByTier` 默认**不再收窄**（要旧行为设
+    // MAGPIE_MONKEYCODE_TIER_FILTER=1），所以这里看到的就是平台目录的全部条目。
+    // 超出账号档位的那些不会藏掉，而是在名字后标「需 Pro 档」—— 实测那种条目
+    // 网关回 403，藏起来只会让人以为插件漏了模型。
     const visible = cached.tier === undefined ? cached.models : filterByTier(cached.models, cached.tier)
-    for (const model of visible) {
+    // 平台标了「未上架」的条目默认也列（实测能调），嫌列表长可以设
+    // MAGPIE_MONKEYCODE_HIDE_UNLISTED=1 关掉。
+    const hideUnlisted = process.env.MAGPIE_MONKEYCODE_HIDE_UNLISTED === "1"
+    // 默认**只列这个账号真能调的条目**（档位不够的一律不进列表）。
+    // 理由：名字后缀「需 Pro 档」放在 chip 上根本压不住信息量 —— 能用的和点了会 403 的
+    // 混在一个列表里，用户还是不知道该选哪个。被挡住的条数改在额度卡片的
+    // 「当前档位」那一行说清（见 tierCoverageText）。
+    // 要看全量：MAGPIE_MONKEYCODE_SHOW_ALL_TIERS=1。
+    const showAllTiers = process.env.MAGPIE_MONKEYCODE_SHOW_ALL_TIERS === "1"
+    // 探测结论说「网关根本没有这个模型」的，直接不列 —— 平台目录会列没上架的东西
+    // （国内站实测 44 条里 10 条回 `模型不存在或无权访问`）。`unknown` 一律保留：
+    // 一次超时不该把好模型弄没。
+    const alive = visible.filter((model) => model.verdict !== "absent")
+    // 两阶段筛：先去掉「未上架」（可选），再按档位。写成两段是为了在
+    // 「一条都不剩」时能退回去 —— 档位判错 / 目录异常时宁可多列，也不给空列表。
+    const candidates = hideUnlisted ? alive.filter((model) => model.hidden !== true) : alive
+    // ⚠ 探测把**全部**条目标成 absent 时必须退回原目录：凭据过期 / 网关抖动会让一次
+    // 刷新把整个模型列表写空（README 铁律 5：config.models 必须有内容）。代价不对称 ——
+    // 多列一条只是点了报错，列空了是整个 provider 在界面上消失。
+    const base = candidates.length > 0 ? candidates : visible
+    const allowed = showAllTiers ? base : base.filter((model) => !tierBlocked(model.apiId, cached.tier))
+    // 同 base 的「档位条目 + 无前缀积分条目」是同一模型的两条计费记录
+    // （国内站 deepseek-flash 实测两条字段逐项相同、只差 UUID 和 129 秒），
+    // 对账号没区别时列两条只会让人选两次。保留档位那条。
+    // 想看全量：MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS=1（hideCreditTwins 自己的逃生阀）。
+    const deduped = hideCreditTwins(allowed.length > 0 ? allowed : base)
+    const shown = deduped.length > 0 ? deduped : base
+    for (const model of shown) {
+      const blocked = tierBlocked(model.apiId, cached.tier)
+      const protocol = model.protocol ?? "anthropic"
+      const npm = SDK_BY_PROTOCOL[protocol] ?? SDK
+      // 名字只说「这是什么模型」；贵不贵由下面的 rate 徽章表达（magpie 显示成 `0.1×`）。
+      const baseName = prettyModelName(model.name)
+      // 只有「全部列出」模式下才需要解释为什么这条不能用 —— 默认模式里不会出现这种条目。
+      const marks = blocked ? [`需 ${tierLabelOf(model.apiId)} 档`] : []
       out[model.id] = {
         id: model.id,
-        // 显示名在读取时算：老缓存里没有 displayName 也能立刻变好看，不用重拉目录。
-        name: model.displayName ?? prettyModelName(model.name),
+        name: marks.length === 0 ? baseName : `${baseName}（${marks.join(" · ")}）`,
         apiId: model.apiId,
-        api: { id: model.apiId, url: site.gatewayBaseUrl, npm: SDK },
+        // 逐模型指定 npm：宿主按它选 SDK 并拼请求路径（见 SDK_BY_PROTOCOL）。
+        api: { id: model.apiId, url: site.gatewayBaseUrl, npm },
         status: "active",
         cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-        // 老缓存里可能还存着平台的 200000 —— 读取时按已知真实窗口兜底。
-        limit: { context: Math.max(model.context || 0, KNOWN_CONTEXT), output: model.output || MAX_OUTPUT },
+        // 倍率徽章（magpie 显示成 `1.0×` / `4.0×`）：平台 input_price 除以基准档 200。
+        // 这是**按平台价目算出来的相对倍数**，不是官方宣称的「模型倍率」
+        // （官方没有公开倍率表，见 catalog.mjs 的 BASE_INPUT_PRICE 注释）。
+        // 价格拿不到就不写这个字段 —— 不编一个数字出来。
+        ...(Number(model.price) > 0 ? { rate: Number(model.price) / BASE_INPUT_PRICE } : {}),
+        // 窗口按目录里的值来：anthropic 通道抬到 1M（有实测），Responses 通道照平台值
+        // （没有 1M 证据，报大了上游回 400，而这个 400 在 magpie 里等于「模型不可用」）。
+        limit: {
+          // ⚠ 平台没给（0）时**不能**退回 KNOWN_CONTEXT：那条路正是 1M 本身，
+          // 等于把上面这句注释反过来做（实测 Responses 条目平台不给 context_limit）。
+          // 0 = 让 magpie 自己去查模型库（HOOKS 十一之三），不编一个数字。
+          context: Number(model.context) > 0 ? Number(model.context) : 0,
+          output: Number(model.output) > 0 ? Number(model.output) : MAX_OUTPUT,
+        },
         modalities: { input: model.image ? ["text", "image"] : ["text"], output: ["text"] },
         capabilities: {
           temperature: true,
@@ -234,9 +301,23 @@ function builtinModels(site) {
  * 档位拿不到就不收窄（`filterByTier` 原样返回）；整条链路失败也不阻塞登录 ——
  * 最差退回内置快照。
  */
-async function warmSignInCatalog(cookie, site, fetchImpl) {
+/**
+ * 登录成功后把「这个账号能用哪些模型」落盘：先推出订阅档位，再按档位收窄目录。
+ *
+ * 这条路径 `await` 的只有「拉目录 + 写缓存」这一小段（1~2 个平台请求）。传 credential
+ * 会让 `warmCatalog` 顺手排一轮可用性探测，但**探测在后台补**、不挡登录返回：
+ * 44 条目录、并发 4、单条超时 20 秒，最坏一轮是 `11 批 × 20s = 220s`，而登录超时是 240 秒。
+ *
+ * 档位拿不到就不收窄（`filterByTier` 原样返回）；整条链路失败也不阻塞登录 ——
+ * 最差退回内置快照。
+ */
+async function warmSignInCatalog(cookie, site, fetchImpl, credential) {
   const tier = await resolveTier(cookie, site, { fetchImpl }).catch(() => undefined)
-  return warmCatalog(cookie, site, { fetchImpl, tier }).catch(() => {})
+  return warmCatalog(cookie, site, {
+    fetchImpl,
+    tier,
+    ...(credential === undefined ? {} : { credential }),
+  }).catch(() => {})
 }
 
 /** 把凭据的 JSON 字符串解析成凭据对象；不可用时返回 undefined。 */
@@ -245,6 +326,28 @@ function credentialOf(auth) {
   const raw = auth.type === "api" ? auth.key : auth.access
   const credential = parseCredential(raw)
   return isUsableCredential(credential) ? credential : undefined
+}
+
+/**
+ * 「当前档位」这一行要说的第二半句：这个档位在**当前目录**里够得着几条。
+ *
+ * 用户看到 pro / ultra 条目会问「为什么我点了不行」，答案就是账号档位。
+ * 读不到目录就不说条数 —— 不猜。
+ */
+function tierCoverageText(site, tier) {
+  const catalog = readCatalog(site.id)
+  if (catalog === undefined || catalog.models.length === 0) return ""
+  // 只算「网关真认」的条目 —— 被探测判成 absent 的不该出现在分母里。
+  const alive = catalog.models.filter((model) => model.verdict !== "absent")
+  if (tier === undefined) return `目录 ${alive.length} 条`
+  const usable = alive.filter((model) => !tierBlocked(model.apiId, tier))
+  // ⚠ 必须跟 `configModels` 用同一套去重再报数：0.2.53 起同 base 的积分孪生会被隐藏，
+  // 这里若还按去重前的条数说「27 条可用」，而列表只有 13 条，就是自己打自己的脸。
+  const shown = hideCreditTwins(usable)
+  const blocked = alive.length - usable.length
+  return blocked > 0
+    ? `${shown.length} 条可用 · 另有 ${blocked} 条需更高档位（已隐藏）`
+    : `${shown.length} 条可用（目录 ${alive.length} 条）`
 }
 
 /** 读一次额度与订阅，拼成 magpie 的 usage 形状。
@@ -317,14 +420,37 @@ async function readUsage(site, credential, fetchImpl, { now } = {}) {
   // 绝不让一条附加读数把整张额度卡片变成错误。
   if (todaySpend.ok) {
     const { credit, calls } = todaySpend.spend
-    // 额度内不产生扣费流水：如实说「未扣积分」，而不是「0.000 积分」那种看着像坏了的样子。
-    const used = credit > 0 || calls > 0
-    windows.push(usageWindow({
-      name: "今日消耗",
-      textOnly: true,
-      display: used ? `${credit} 积分 / ${calls} 次调用` : "今日未扣积分（额度内）",
-    }))
+    // 用户要的是「今日消耗 x / y 积分 · 剩余 z%」那种进度条。
+    // 平台**不下发**「总额度」，所以分母只能取「当前余额 + 今日已扣」= 今天开始时的池子，
+    // 已用 = 今日已扣。这条口径要写在这里，别让人以为是平台给的总量。
+    const pool = Number(credit) + Number(wallet.balance)
+    if (Number.isFinite(pool) && pool > 0) {
+      windows.push(usageWindow({
+        name: "今日消耗",
+        amount: credit,
+        limit: pool,
+        unit: "积分",
+      }))
+    } else {
+      // 余额 ≤ 0（透支过）时没有合法分母 —— 退回纯文字，不为画条编一个分母。
+      const used = credit > 0 || calls > 0
+      windows.push(usageWindow({
+        name: "今日消耗",
+        textOnly: true,
+        display: used ? `${credit} 积分 / ${calls} 次调用` : "今日未扣积分（额度内）",
+      }))
+    }
   }
+
+  // 档位行放最前：第一眼要看到「这个号是什么档、目录里够得着几条」，
+  // 后面才是额度明细。模型名里的「需 Pro 档」就是靠这一行解释的。
+  const coverage = tierCoverageText(site, plan)
+  const tierName = plan === undefined ? "档位未知" : `MonkeyCode ${PLAN_LABELS[plan] ?? plan}`
+  windows.unshift(usageWindow({
+    name: "当前档位",
+    textOnly: true,
+    display: coverage.length > 0 ? `${tierName} · ${coverage}` : tierName,
+  }))
 
   return buildUsage({
     ...(plan === undefined ? {} : { plan: `MonkeyCode ${PLAN_LABELS[plan]}` }),
@@ -394,7 +520,7 @@ async function signInWithBrowser(site, { fetchImpl, signal } = {}) {
   // 登录成功的**这一刻**就把「这个账号能调什么」落盘：magpie 紧接着会调
   // `provider.models`，而那里只读缓存（钩子里发网络请求就会变成「已登录但
   // 无法列出它」）。失败不阻塞登录 —— 拉不到就退回内置快照。
-  await warmSignInCatalog(cookie, site, fetchImpl)
+  await warmSignInCatalog(cookie, site, fetchImpl, credential)
   return signInSuccess({
     // MonkeyCode 的凭据是「一次性签发的静态材料」，没有 refresh_token ——
     // 整份 JSON 进 access；refresh 由 signInSuccess 填同一份（那一格是
@@ -404,6 +530,44 @@ async function signInWithBrowser(site, { fetchImpl, signal } = {}) {
     accountId: nickname ?? "",
     uid: profile?.userId ?? "",
   })
+}
+
+/**
+ * 把「模型级失败」翻成 404。
+ *
+ * HOOKS.md 第七节：模型不存在回 **404**（只搁置这个模型），登录被拒才回 401/403
+ * （标记**整个账号**，用户要重新登录才能恢复）。MonkeyCode 网关不守这条：
+ *   · basic 账号请求 pro 模型        → `403 Forbidden`
+ *   · 平台目录列了但没上架的模型      → `502 {"message":"模型不存在或无权访问"}`
+ * 原样透传，magpie 会把整个账号当登录失效停掉 —— 点错一个模型就掉登录。
+ *
+ * 判定原则：**只有确定是凭据/签名问题才让 403 透传**，其余一律当模型级。
+ *   · 401                              → 透传（真的登录失效）
+ *   · 403 + `invalid ohmyagent request` → 透传（签名/凭据，属于账号级）
+ *   · 403 + Forbidden / 模型无权 / 不存在 → 404
+ *   · 502 + 模型不存在 / 无权访问        → 404
+ *   · 404 / 其它                        → 透传
+ *
+ * 必须用 `clone()` 读正文：body 只能消费一次，读掉就拿不回给 magpie 了。
+ */
+async function modelErrorAs404(response) {
+  if (response.status !== 403 && response.status !== 502) return response
+  let text = ""
+  try {
+    text = await response.clone().text()
+  } catch {
+    return response
+  }
+  if (/invalid ohmyagent request|signature|invalid api key|unauthori[sz]ed/i.test(text)) return response
+  // 只认「模型不存在 / 无权访问」这一族。别加 `|model` 这种宽词：上游 5xx 的正文里
+  // 常有 "model upstream overloaded"，翻成 404 会把「重试就好」说成「模型坏了」
+  // （ERROR-CODES.md R4）。
+  if (/forbidden|no access|无权访问|不存在|not found|model not found/i.test(text)) {
+    const headers = new Headers(response.headers)
+    if (!headers.get("content-type")) headers.set("content-type", "application/json; charset=utf-8")
+    return new Response(text, { status: 404, statusText: "Model Not Available", headers })
+  }
+  return response
 }
 
 /**
@@ -526,7 +690,10 @@ export function makePlugin(site) {
                     if (!issued.ok) {
                       return { type: "failed", error: `登录成功，但换取网关凭据失败（${issued.error}）` }
                     }
-                    await warmSignInCatalog(session.cookie, site)
+                    await warmSignInCatalog(session.cookie, site, undefined, {
+                      access_token: issued.apiKey,
+                      signing_secret: issued.signingSecret,
+                    })
                     const profile = await fetchProfile(session.cookie, site)
                     return signInSuccess({
                       access: JSON.stringify({
@@ -606,7 +773,10 @@ export function makePlugin(site) {
                           + "桌面版里的登录可能已经过期 —— 重新打开桌面版登录一次即可。",
                       }
                     }
-                    await warmSignInCatalog(desk.cookie, site)
+                    await warmSignInCatalog(desk.cookie, site, undefined, {
+                      access_token: issued.apiKey,
+                      signing_secret: issued.signingSecret,
+                    })
                     const profile = await fetchProfile(desk.cookie, site)
                     return signInSuccess({
                       access: JSON.stringify({
@@ -889,30 +1059,50 @@ export function makePlugin(site) {
               // 换完**再**补 system、**再**算签名：签名覆盖的是 prompt（system），
               // 与 model 无关，但顺序上仍以「最终要发出去的 body」为准最稳。
               if (text !== undefined) {
+                const byId = new Map()
                 const catalog = readCatalog(site.id)
                 if (catalog !== undefined && catalog.models.length > 0) {
-                  const byId = new Map(catalog.models.map((model) => [model.id, model.apiId]))
-                  try {
-                    const parsed = JSON.parse(text)
-                    const key = typeof parsed.model === "string" ? parsed.model : ""
-                    const mapped = byId.get(key)
-                    if (mapped !== undefined && mapped !== key && mapped.length > 0) {
-                      parsed.model = mapped
-                      text = JSON.stringify(parsed)
-                      body = text
-                    }
-                  } catch {}
+                  for (const model of catalog.models) byId.set(model.id, model.apiId)
                 }
+                // 目录还没拉到（登录刚完成还没落盘 / 缓存被删）时退回内置快照的映射。
+                // 少了这层兜底，magpie 会把 slug 原样发出去，上游对 slug 一律 403。
+                for (const [id, , , apiId] of site.models) {
+                  if (typeof apiId === "string" && apiId.length > 0 && !byId.has(id)) byId.set(id, apiId)
+                }
+                try {
+                  const parsed = JSON.parse(text)
+                  const key = typeof parsed.model === "string" ? parsed.model : ""
+                  const mapped = byId.get(key)
+                  if (mapped !== undefined && mapped !== key && mapped.length > 0) {
+                    parsed.model = mapped
+                    text = JSON.stringify(parsed)
+                    body = text
+                  }
+                } catch {}
               }
 
               // 网关要求被签名的 prompt 非空：没有 system 的请求它会一律回
               // `403 invalid ohmyagent request`（2026-11-04 实测：不带 system 的
               // 探测 403、带 system 的同样请求 200）。用户直接对话时 magpie 经常
               // 不发 system —— 这里补一句最小的并据它签名，否则整条链路走不通。
+              //
+              // ⚠ 补的**字段名跟端点走**（2026-12-09 实测）：
+              //   /messages          → 顶层 `system`（Anthropic）
+              //   /responses         → 顶层 `instructions`（Responses 不认 system，补错等于没补）
+              //   /chat/completions  → messages 数组里插一条 role:"system"（Chat 不认顶层 system）
+              // 三种形状的 body 里都有 `messages`，靠 body 猜会把 Anthropic 和 Chat 弄混，
+              // 所以只认 URL。
               if (text !== undefined && signingPrompt(parseBodyQuietly(text)).length === 0) {
                 try {
                   const parsed = JSON.parse(text)
-                  parsed.system = FALLBACK_SYSTEM
+                  if (/\/responses\/?(\?|$)/.test(url)) {
+                    parsed.instructions = FALLBACK_SYSTEM
+                  } else if (/\/chat\/completions\/?(\?|$)/.test(url)) {
+                    const messages = Array.isArray(parsed.messages) ? parsed.messages : []
+                    parsed.messages = [{ role: "system", content: FALLBACK_SYSTEM }, ...messages]
+                  } else {
+                    parsed.system = FALLBACK_SYSTEM
+                  }
                   text = JSON.stringify(parsed)
                   body = text
                 } catch {}
@@ -928,9 +1118,7 @@ export function makePlugin(site) {
                 signal: init?.signal ?? request?.signal ?? AbortSignal.timeout(300_000),
               })
 
-              // 登录被拒：401 原样交回，magpie 会标记并要求重新登录；
-              // 模型不存在：404 原样交回，magpie 只搁置这个模型。
-              return response
+              return await modelErrorAs404(response)
             },
           }
         },
@@ -945,8 +1133,10 @@ export function makePlugin(site) {
           // 再拿 max_tokens:1 的探测筛一遍只会误杀能用的模型（见 catalog.mjs）。
           if (isStale(readCatalog(site.id)) && credential.session_cookie !== undefined) {
             // 沿用同一套口径：先推档位，再按档位收窄，否则刷新一次又变回「四类混列」。
+            // credential 一起传进去 —— 刷新要顺手做一次可用性探测，
+            // 把「平台列了但网关不认」的条目标成 absent（见 catalog.mjs 的 probeVerdict）。
             resolveTier(credential.session_cookie, site)
-              .then((tier) => refreshCatalog(credential.session_cookie, site, { tier }))
+              .then((tier) => refreshCatalog(credential.session_cookie, site, { tier, credential }))
               .catch(() => {})
           }
           const key = credential.user_id ?? credential.access_token
@@ -969,7 +1159,15 @@ export function makePlugin(site) {
             }
           }
           const result = await claimCheckin(credential, site)
-          if (result.kind === "already-claimed") return { outcome: "done", message: result.message ?? "今天已经签到过了" }
+          if (result.kind === "already-claimed") {
+            // 带上当天实际到账的积分：国际站会显示「+100」，国内站以前什么都不显示，
+            // 让人以为国内站不给积分（实际两站都给 100，见 credits.mjs 的实测记录）。
+            return {
+              outcome: "done",
+              ...(result.credit ? { credit: result.credit } : {}),
+              message: result.message ?? "今天已经签到过了",
+            }
+          }
           // 验证题形态变了（题面不认识 / 参数越界 / 预算打穿）→ captcha：
           // 让用户去官方页面手动签，而不是反复重试一个解不开的题。
           if (result.kind === "captcha") return { outcome: "captcha", message: result.message ?? "厂商要求验证码，请到官方页面手动签到" }

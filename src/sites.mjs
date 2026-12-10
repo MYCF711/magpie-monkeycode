@@ -49,10 +49,10 @@ const DEEPSEEK_CONTEXT = 1_048_576
  * 无法列出它」）。所以 magpie 里用连字符压平的 id，上游真实 id 交给 `apiId`。
  */
 const MODELS = [
-  ["deepseek-flash", "DeepSeek-Flash · 积分", DEEPSEEK_CONTEXT],
-  ["deepseek-v4-flash", "DeepSeek-V4-Flash · 积分", DEEPSEEK_CONTEXT],
-  ["deepseek-v4-pro", "DeepSeek-V4-Pro · 积分", DEEPSEEK_CONTEXT],
-  ["glm-5", "GLM-5 · 积分", undefined],
+  ["deepseek-flash", "DeepSeek-V4.1-Flash", DEEPSEEK_CONTEXT],
+  ["deepseek-v4-flash", "DeepSeek-V4-Flash", DEEPSEEK_CONTEXT],
+  ["deepseek-v4-pro", "DeepSeek-V4-Pro", DEEPSEEK_CONTEXT],
+  ["glm-5", "GLM-5", undefined],
 ]
 
 /** 单次输出上限（Anthropic max_tokens 的默认值，上游实测可到 100000）。 */

@@ -226,7 +226,7 @@ test("fetchTodaySpend：HTTP 500 / 网络抛错 / 业务码非 0 / 缺 transacti
 
 // ── e) readUsage 里的窗口形状 ────────────────────────────────────────
 
-test("readUsage：成功时在最后追加 textOnly 的「今日消耗」，没有 used / amount / limit", async () => {
+test("readUsage：成功时追加数量型的「今日消耗」——已用 = 今日扣费，分母 = 余额 + 今日扣费", async () => {
   const { fetchImpl } = platformFetch({
     pages: [pageBody([record(TODAY + 3600, 98_914, "model_consumption")])],
   })
@@ -234,29 +234,64 @@ test("readUsage：成功时在最后追加 textOnly 的「今日消耗」，没�
   assert.equal(usage.error, undefined)
   const today = usage.windows.find((w) => w.name === "今日消耗")
   assert.ok(today, "读成功就必须有「今日消耗」")
-  assert.equal(today.textOnly, true, "宿主靠这个字段判断「有意的纯文字窗口」，缺了会报 used 必填")
-  assert.equal(today.used, undefined, "textOnly 窗口不能带 used")
-  assert.equal(today.amount, undefined)
-  assert.equal(today.limit, undefined)
-  assert.equal(today.balance, undefined)
-  assert.equal(today.display, "98.914 积分 / 1 次调用")
-  // 位置：原有两个窗口之后。
+  // 用户要的是「x / y 积分 · 剩余 z%」那种进度条，所以是数量型窗口，不再是纯文字。
+  assert.equal(today.textOnly, undefined, "有占比的窗口不能带 textOnly")
+  assert.equal(today.amount, 98.914, "已用 = 今日已扣积分")
+  assert.ok(Math.abs(today.limit - 111.414) < 1e-6, `分母 = 余额 12.5 + 今日 98.914，收到 ${today.limit}`)
+  assert.equal(today.unit, "积分")
+  assert.equal(today.used, Math.round((98.914 / today.limit) * 10000) / 100, "used 由 amount/limit 自动算")
+  assert.equal(today.balance, undefined, "数量型不是钱包型")
+  // 位置：档位行在最前，今日消耗在最后。
   assert.equal(usage.windows.at(-1).name, "今日消耗")
-  assert.deepEqual(usage.windows.map((w) => w.name), ["每日额度", "积分余额", "今日消耗"])
+  assert.deepEqual(usage.windows.map((w) => w.name), ["当前档位", "每日额度", "积分余额", "今日消耗"])
 })
 
-test("readUsage：数字格式与百智云一致（98.79 积分 / 36 次调用），整数不带多余小数位", async () => {
+test("readUsage：档位行放在最前，说清档位与目录里够得着几条", async () => {
+  const { fetchImpl } = platformFetch({ pages: [pageBody([])], plan: "basic" })
+  const usage = await readUsage(site, credential, fetchImpl, { now })
+  const tier = usage.windows[0]
+  assert.equal(tier.name, "当前档位")
+  assert.equal(tier.textOnly, true)
+  assert.match(tier.display, /MonkeyCode Basic/)
+  // 目录读不到时至少把档位说出来，不编条数。
+  assert.equal(tier.used, undefined)
+})
+
+test("readUsage：余额透支时今日消耗退回纯文字（没有合法分母就不画条）", async () => {
+  const overdrawn = { balance: -8_191, daily_token_balance: 0, daily_token_limit: 0 }
+  const { fetchImpl } = platformFetch({
+    pages: [pageBody([record(TODAY + 3600, 5_000, "model_consumption")])],
+    wallet: overdrawn,
+  })
+  const usage = await readUsage(site, credential, fetchImpl, { now })
+  assert.equal(usage.error, undefined, "透支不能让整张卡片报错")
+  const today = usage.windows.find((w) => w.name === "今日消耗")
+  assert.equal(today.textOnly, true, "分母 ≤ 0 时不许编一个分母出来")
+  assert.equal(today.display, "5 积分 / 1 次调用")
+})
+
+test("readUsage：数字格式（98.79 积分 / 36 次调用在余额透支时仍照实说）", async () => {
   // 35 条 2744 + 1 条 2750 = 98790 千分之一积分 = 98.79 积分，共 36 次调用。
   const transactions = [
     ...Array.from({ length: 35 }, (_, index) => record(TODAY + 100 + index, 2_744)),
     record(TODAY + 200, 2_750),
   ]
-  const ok = await readUsage(site, credential, platformFetch({ pages: [pageBody(transactions)] }).fetchImpl, { now })
+  const overdrawn = { balance: -100_000, daily_token_balance: 0, daily_token_limit: 0 }
+  const ok = await readUsage(site, credential, platformFetch({ pages: [pageBody(transactions)], wallet: overdrawn }).fetchImpl, { now })
   assert.equal(ok.windows.find((w) => w.name === "今日消耗").display, "98.79 积分 / 36 次调用")
 
-  const zero = await readUsage(site, credential, platformFetch({ pages: [pageBody([])] }).fetchImpl, { now })
+  const zero = await readUsage(site, credential, platformFetch({ pages: [pageBody([])], wallet: overdrawn }).fetchImpl, { now })
   // 额度内不产生扣费流水：说清楚「没扣」，而不是「0 积分」那种看着像读数坏了的样子。
   assert.equal(zero.windows.find((w) => w.name === "今日消耗").display, "今日未扣积分（额度内）")
+})
+
+test("readUsage：数量型窗口里 amount 为 0 时 used 就是 0（今日没花也照画）", async () => {
+  const { fetchImpl } = platformFetch({ pages: [pageBody([])] })
+  const usage = await readUsage(site, credential, fetchImpl, { now })
+  const today = usage.windows.find((w) => w.name === "今日消耗")
+  assert.equal(today.amount, 0)
+  assert.equal(today.limit, 12.5, "分母 = 余额 12.5 + 今日 0")
+  assert.equal(today.used, 0)
 })
 
 test("readUsage：流水接口失败 → 没有「今日消耗」，其它窗口照常，整张卡片不报错", async () => {
@@ -270,7 +305,7 @@ test("readUsage：流水接口失败 → 没有「今日消耗」，其它窗口
     assert.equal(usage.error, undefined, `${name} 不能让额度卡片报错`)
     assert.equal(usage.windows.some((w) => w.name === "今日消耗"), false, `${name}：不该有「今日消耗」`)
     // 其它窗口一个都不能少。
-    assert.deepEqual(usage.windows.map((w) => w.name), ["每日额度", "积分余额"])
+    assert.deepEqual(usage.windows.map((w) => w.name), ["当前档位", "每日额度", "积分余额"])
     assert.equal(usage.windows.find((w) => w.name === "积分余额").balance, 12.5)
     assert.equal(usage.plan, "MonkeyCode Basic")
   }

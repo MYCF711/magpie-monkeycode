@@ -279,6 +279,18 @@ function Xm(e){ const t=e?.remark?.trim(); return t ? jR(t) : Xc(e?.model) }    
 
 ## 4. 目录整改契约
 
+> **2026-12-09 变更（0.2.51）：这一节的「收窄」默认关闭。**
+>
+> 用户要求「平台目录里有的模型全列出来」，所以 `filterByTier()` 默认原样返回，
+> R1–R3 只在 `MAGPIE_MONKEYCODE_TIER_FILTER=1` 时生效。同时：
+>
+> - `is_hidden` 条目不再丢（实测 `monkeycode-basic/deepseek-v4-flash` 200），由
+>   `MAGPIE_MONKEYCODE_HIDE_UNLISTED=1` 控制是否隐藏；
+> - `interface_type=openai_responses` 不再丢，走 `@ai-sdk/openai` → `/responses`；
+> - 超出账号档位的条目不藏，名字后标「需 Pro 档 / 需 Ultra 档」。
+>
+> 下面的 R1–R3 与清单仍是对「收窄模式」的正确描述，保留作为该模式的行为依据。
+
 ### 4.0 现有实现的核查结论
 
 | 现有写法 | 判定 | 说明 |
