@@ -301,10 +301,18 @@ function builtinModels(site) {
  * 档位拿不到就不收窄（`filterByTier` 原样返回）；整条链路失败也不阻塞登录 ——
  * 最差退回内置快照。
  */
+/**
+ * 登录成功后把「这个账号能用哪些模型」落盘：先推出订阅档位，再按档位收窄目录。
+ *
+ * 这条路径 `await` 的只有「拉目录 + 写缓存」这一小段（1~2 个平台请求）。传 credential
+ * 会让 `warmCatalog` 顺手排一轮可用性探测，但**探测在后台补**、不挡登录返回：
+ * 44 条目录、并发 4、单条超时 20 秒，最坏一轮是 `11 批 × 20s = 220s`，而登录超时是 240 秒。
+ *
+ * 档位拿不到就不收窄（`filterByTier` 原样返回）；整条链路失败也不阻塞登录 ——
+ * 最差退回内置快照。
+ */
 async function warmSignInCatalog(cookie, site, fetchImpl, credential) {
   const tier = await resolveTier(cookie, site, { fetchImpl }).catch(() => undefined)
-  // 传 credential 才会顺手做可用性探测（默认开，见 catalog.mjs 的 refreshCatalog）。
-  // 登录这一刻正是「用户马上要看列表」的时候，探测能让他第一次打开就不看见死模型。
   return warmCatalog(cookie, site, {
     fetchImpl,
     tier,
