@@ -27,9 +27,6 @@ import { join } from "node:path"
 
 // UA 只从 platform-http 取一份（目录、平台 REST、网关共用同一条），见那里的注释。
 import { UA } from "../platform-http.mjs"
-// 只有一个调用点（refreshCatalog 读一次钱包），用来判断「这个号今天有没有每日额度」。
-// credits.mjs 不 import 本文件，没有循环依赖。
-import { fetchWallet } from "./credits.mjs"
 
 /**
  * 已知的真实窗口下限：实测 500K token 的请求照样 200，DeepSeek v4 系列是 1M。
@@ -362,17 +359,14 @@ export async function fetchCatalog(cookie, site, { fetchImpl = fetch, timeoutMs 
 }
 
 /** 写缓存。`tier` 一并落盘：读的时候按它再筛一遍，刷新时也沿用它。 */
-export function writeCatalog(providerId, models, { tier, dailyQuota } = {}) {
+export function writeCatalog(providerId, models, { tier, fetchedAt = Date.now() } = {}) {
   const file = catalogPath(providerId)
   try {
     mkdirSync(join(file, ".."), { recursive: true })
     const payload = {
-      fetchedAt: Date.now(),
+      fetchedAt,
       models,
       ...(tier === undefined ? {} : { tier }),
-      // 这个账号当天有没有每日赠送额度。决定显示名写「每日额度」还是「积分」——
-      // Basic 账号自 2026-11-11 起是 0，所有条目实际都扣积分。
-      ...(dailyQuota === undefined ? {} : { dailyQuota }),
     }
     writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`)
     return true
@@ -393,11 +387,10 @@ export function readCatalog(providerId) {
   try {
     const parsed = JSON.parse(readFileSync(catalogPath(providerId), "utf8"))
     if (!Array.isArray(parsed?.models) || parsed.models.length === 0) return undefined
-    const dailyQuota = parsed.dailyQuota !== false
     const models = parsed.models.map((model) => {
       if (model === null || typeof model !== "object") return model
       const source = typeof model.apiId === "string" && model.apiId.trim().length > 0 ? model.apiId : model.name
-      const displayName = prettyModelName(source, { dailyQuota })
+      const displayName = prettyModelName(source)
       // 老缓存（0.2.50 之前）没有 protocol 字段 —— 那时候只收 anthropic，所以补默认值。
       // 少了这一步，升级后第一批请求会把 `undefined` 当 npm 用。
       const protocol = PROTOCOLS.has(model.protocol) ? model.protocol : "anthropic"
@@ -411,8 +404,6 @@ export function readCatalog(providerId) {
       // 落盘时用的档位。读的时候再按它筛一遍（幂等），这样即使某次刷新没传
       // tier，也不会把 pro / ultra 又放回来。
       ...(typeof parsed.tier === "string" ? { tier: parsed.tier } : {}),
-      // 老缓存没有这个字段 ⇒ 当成「有每日额度」（旧行为），不会因为升级而改文案。
-      dailyQuota: parsed.dailyQuota !== false,
     }
   } catch {
     return undefined
@@ -501,12 +492,20 @@ export async function probeVerdict(credential, site, model, { fetchImpl = fetch,
         "anthropic-version": "2023-06-01",
         "x-api-key": credential.access_token,
         "X-OhMyAgent-Signature": signature,
+        // ⚠ 必须显式带官方 UA：不设就是透传宿主的 `magpie/<version>`，上游网关按
+        // `<产品名>/<版本>` 认第三方客户端 ⇒ 403 TM.00000001（AGENTS 坑 30）。
+        // 同一文件的 fetchCatalog / fetchPrices 都带了，这里漏过一次，后果见下面的 403 判据。
+        "user-agent": UA,
       },
       body: JSON.stringify(request.body),
       signal: AbortSignal.timeout(timeoutMs),
     })
     const text = await response.text().catch(() => "")
     if (response.status === 200) return "ok"
+    // ⚠ 凭据 / 签名 / 风控类 403 与「模型不存在」共用 403 —— 判成 absent 会把
+    // **整个目录**删空（凭据过期时每条都 403，每一条都 absent）。这类必须是 unknown，
+    // 与 loader 侧 modelErrorAs404「只有 invalid ohmyagent request 才透传 403」同一套判据。
+    if (response.status === 403 && /invalid ohmyagent request|signature|invalid api key|unauthori[sz]ed|TM\.\d+/i.test(text)) return "unknown"
     if (response.status === 403 || response.status === 404) return "absent"
     if (/不存在|无权访问|not_found|no access|model not found/i.test(text)) return "absent"
     return "unknown"
@@ -522,7 +521,7 @@ export async function probeVerdict(credential, site, model, { fetchImpl = fetch,
  *
  * @returns {Promise<Array<object>>} 每条加上 `verdict`
  */
-export async function probeCatalog(credential, site, models, { concurrency = 4, probe } = {}) {
+export async function probeCatalog(credential, site, models, { concurrency = 4, probe, fetchImpl = fetch, timeoutMs = 20_000 } = {}) {
   const judge = typeof probe === "function"
     ? async (model) => {
       const value = await probe(credential, site, model).catch(() => false)
@@ -530,7 +529,9 @@ export async function probeCatalog(credential, site, models, { concurrency = 4, 
       if (typeof value === "string" && VERDICTS.has(value)) return value
       return "unknown"
     }
-    : (model) => probeVerdict(credential, site, model)
+    // ⚠ fetchImpl / timeoutMs 必须透传：probeVerdict 默认走全局 fetch，
+    // 注入的假上游对探测无效（测试测不到真行为），真机上也会绕过代理 / 超时配置。
+    : (model) => probeVerdict(credential, site, model, { fetchImpl, timeoutMs })
   const out = []
   for (let i = 0; i < models.length; i += concurrency) {
     const batch = models.slice(i, i + concurrency)
@@ -657,54 +658,85 @@ export function filterByTier(models, tier) {
 }
 
 /**
- * 拉一次并落盘（后台用）。永不抛错 —— 目录刷新失败不该打断任何用户操作。
+ * 拉一次目录 + 倍率，得到「这次平台给了什么」的快照（还没探测）。
  *
- * ⚠ **默认不探测**（`probe !== true`）：平台的 `GET /api/v1/users/models` 返回的
- * 本来就是「这个账号当前能调什么」（按权限 / 订阅过滤过的清单，2026-11-04 国际站
- * 实测：全站 45 条、这个账号只有 4 条）。再用 `probeModel` 二次筛一遍有两个坏处：
- *
- * 1. **会误杀**：探测发的是 `max_tokens: 1` 的最小请求，慢一点 / 被限流 / 上游对
- *    这个形状挑刺，都会让一条本来能用的模型被标成 `usable: false` 而不显示；
- * 2. **每刷一次目录就打 N 个真请求**，白白消耗额度。
- *
- * 所以可用性以**平台清单 + 账号档位**为准。探测保留成显式开关
- * （`{ probe: true, credential }`），只在要复核「平台说了能调、实际 403」时才用。
+ * 拆出来是因为探测是另一件事：`probeCatalog` 每条发一个真请求、每批并发 4，
+ * 最坏一轮 `ceil(N/4) × timeoutMs`，不能和「拉目录」混在同一条返回路径上。
  */
-export async function refreshCatalog(cookie, site, options = {}) {
-  const result = await fetchCatalog(cookie, site, options)
-  if (!result.ok) return false
-  const tier = options.tier ?? readCatalog(site.id)?.tier
+async function catalogSnapshot(cookie, site, { fetchImpl = fetch, timeoutMs = 20_000, tier } = {}) {
+  const result = await fetchCatalog(cookie, site, { fetchImpl, timeoutMs })
+  if (!result.ok) return { ok: false, error: result.error }
   const narrowed = filterByTier(result.models, tier)
-  // **默认探测**（0.2.51 起）：平台目录会列「没上架」的模型 —— 2026-12-09 实测国内站
-  // 44 条里 10 条网关直接回 `模型不存在或无权访问`。不探一遍就列出来，
-  // 用户看到的是「26 条可选，点了 12 条报错」。关掉：`MAGPIE_MONKEYCODE_PROBE=0`。
-  const probing = options.probe ?? process.env.MAGPIE_MONKEYCODE_PROBE !== "0"
   // 倍率：平台「每百万 token 积分单价」→ magpie 的 rate（徽章显示成 0.1×）。
-  // 放在探测之前合并，探测只是加 verdict，不会丢 price。
-  const prices = await fetchPrices(cookie, site, options).catch(() => new Map())
-  const priced = narrowed.map((model) => {
+  // 探测只加 verdict、不碰 price，所以在这里合一次就够。
+  const prices = await fetchPrices(cookie, site, { fetchImpl, timeoutMs }).catch(() => new Map())
+  const models = narrowed.map((model) => {
     const price = prices.get(model.apiId)
     return price === undefined ? model : { ...model, price }
   })
-  const models = probing && options.credential !== undefined
-    ? await probeCatalog(options.credential, site, priced, options)
-    : priced
-  // 这个号当天还有没有每日赠送额度 —— 决定显示名写「每日额度」还是「积分」。
-  // Basic 账号自 2026-11-11 起 `daily_token_limit` 就是 0，所有条目实际都扣积分；
-  // 名字还写「每日额度」等于告诉用户一件不会发生的事。
-  // 读不到钱包就不写这个字段（readCatalog 会按「有额度」处理，与旧行为一致）。
-  const wallet = await fetchWallet(cookie, site, options).catch(() => ({ ok: false }))
-  const dailyQuota = wallet.ok ? Number(wallet.dailyTokenLimit) > 0 : undefined
-  return writeCatalog(site.id, models, { tier, ...(dailyQuota === undefined ? {} : { dailyQuota }) })
+  return { ok: true, models }
 }
 
 /**
- * 登录成功的那一刻就把目录落盘（调用方 `await`）。
+ * 探测一轮并把带 verdict 的目录重写进缓存。
+ *
+ * ⚠ **调用方不许 await 它**。0.2.54 把它串在登录成功的返回路径上：44 条目录、
+ * 并发 4、单次 300ms 实测 +3.4 秒，而单条 `timeoutMs` 是 20 秒 ⇒ 最坏
+ * `11 批 × 20s = 220s`，紧贴 `BROWSER_LOGIN_TIMEOUT_MS`（240s）。一个几秒就能
+ * 返回的登录会被探测拖到接近超时上限，而且这 44 次真请求正好打在用户最想看到
+ * 模型列表的那一刻。
+ *
+ * `stamp` 是落盘那一刻的时间戳：期间缓存若被另一次刷新（换档位 / 换账号）重写，
+ * 这一轮的探测结果就作废，不许拿旧的盖新的。
+ */
+function probeInBackground(credential, site, models, { fetchImpl = fetch, timeoutMs = 20_000, tier, stamp } = {}) {
+  return probeCatalog(credential, site, models, { fetchImpl, timeoutMs })
+    .then((probed) => {
+      if (readCatalog(site.id)?.fetchedAt !== stamp) return false
+      return writeCatalog(site.id, probed, { tier, fetchedAt: stamp })
+    })
+    .catch(() => {})
+}
+
+/**
+ * 拉一次并落盘（后台用）。永不抛错 —— 目录刷新失败不该打断任何用户操作。
+ *
+ * 先落「未探测」的目录，探测在后台补：一次刷新要么让列表更新，要么什么都不改，
+ * 不会因为探测慢而拖着调用方（登录窗口 / 额度卡片）。
+ *
+ * 探测默认开（`MAGPIE_MONKEYCODE_PROBE=0` 关）：平台目录会列「没上架」的模型 ——
+ * 2026-12-09 实测国内站 44 条里 10 条网关直接回 `模型不存在或无权访问`。
+ * 只有 `absent` 会被剔出列表，见 `probeVerdict` 的三分判据。
+ */
+export async function refreshCatalog(cookie, site, options = {}) {
+  const tier = options.tier ?? readCatalog(site.id)?.tier
+  const snapshot = await catalogSnapshot(cookie, site, { ...options, tier })
+  if (!snapshot.ok) return false
+  const stamp = Date.now()
+  if (!writeCatalog(site.id, snapshot.models, { tier, fetchedAt: stamp })) return false
+  const probing = options.probe ?? process.env.MAGPIE_MONKEYCODE_PROBE !== "0"
+  if (probing && options.credential !== undefined) {
+    probeInBackground(options.credential, site, snapshot.models, {
+      fetchImpl: options.fetchImpl,
+      timeoutMs: options.timeoutMs,
+      tier,
+      stamp,
+    })
+  }
+  return true
+}
+
+/**
+ * 登录成功的那一刻就把目录落盘（调用方 `await` 的只是「拉目录 + 写缓存」这一小段）。
  *
  * 为什么必须在这一刻：magpie 紧接着会调 `provider.models`，而那里**只读缓存**
  * （在钩子里发网络请求就会变成「已登录但 magpie 无法列出它」，见本文件顶部）。
  * 缓存没有内容时，`configModels` 只能退回内置快照 —— 用户看到的是一张跟自己
  * 账号无关的通用表（2026-11-04 用户反馈的「basic / pro / ultra / 积分怎么这么多」）。
+ *
+ * 探测**不在这里等**：这一小段只有 1~2 个平台请求（几百毫秒），探测 N 个网关请求
+ * 放到后台，写完再重写缓存。用户第一次打开会话看到的是真目录（可能含少量
+ * 未探测条目），几秒后 verdict 补齐。
  *
  * `tier` 传账号的订阅档位（由 `resolveTier()` 推出来）：给了就按档位收窄，
  * 拿不到就按平台清单原样落盘。
@@ -714,18 +746,15 @@ export async function refreshCatalog(cookie, site, options = {}) {
  * @returns {Promise<{ ok: boolean, count?: number, error?: string }>}
  */
 export async function warmCatalog(cookie, site, { fetchImpl = fetch, timeoutMs = 20_000, tier, credential, probe } = {}) {
-  const result = await fetchCatalog(cookie, site, { fetchImpl, timeoutMs })
-  if (!result.ok) return { ok: false, error: result.error }
-  const narrowed = filterByTier(result.models, tier)
-  const prices = await fetchPrices(cookie, site, { fetchImpl, timeoutMs }).catch(() => new Map())
-  const priced = narrowed.map((model) => {
-    const price = prices.get(model.apiId)
-    return price === undefined ? model : { ...model, price }
-  })
+  const snapshot = await catalogSnapshot(cookie, site, { fetchImpl, timeoutMs, tier })
+  if (!snapshot.ok) return { ok: false, error: snapshot.error }
+  const stamp = Date.now()
+  if (!writeCatalog(site.id, snapshot.models, { tier, fetchedAt: stamp })) {
+    return { ok: false, error: "目录缓存写不进去" }
+  }
   const probing = probe ?? process.env.MAGPIE_MONKEYCODE_PROBE !== "0"
-  const models = probing && credential !== undefined
-    ? await probeCatalog(credential, site, priced, { fetchImpl, timeoutMs })
-    : priced
-  const written = writeCatalog(site.id, models, { tier })
-  return written ? { ok: true, count: models.length } : { ok: false, error: "目录缓存写不进去" }
+  if (probing && credential !== undefined) {
+    probeInBackground(credential, site, snapshot.models, { fetchImpl, timeoutMs, tier, stamp })
+  }
+  return { ok: true, count: snapshot.models.length }
 }

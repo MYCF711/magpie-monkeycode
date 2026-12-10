@@ -31,7 +31,7 @@ import { readDesktopBaizhiSession, readDesktopMonkeyCodeSession } from "./deskto
 // 账号库读盘只有一份实现（前缀判据 / 坏库 → ok:false 都在里面），见 provision.mjs。
 import { readProvisionedAccounts } from "./provision.mjs"
 import { loginWithPassword } from "./password-login.mjs"
-import { filterByTier, hideCreditTwins, KNOWN_CONTEXT, isStale, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
+import { filterByTier, hideCreditTwins, isStale, BASE_INPUT_PRICE, prettyModelName, readCatalog, refreshCatalog, tierBlocked, tierLabelOf, warmCatalog } from "./catalog.mjs"
 // 百智云的两件，只用于回答「窗口里读到的那枚 cookie 算不算登录完成」：
 // BAIZHI 给出控制台的 profile 端点与 cookie 名，fetchProfile 是那个只读查询本身。
 // 它们不碰百智云的推理链路，也不参与国际站的任何判断（国际站不认百智云 SSO）。
@@ -199,13 +199,17 @@ function configModels(site) {
     // 两阶段筛：先去掉「未上架」（可选），再按档位。写成两段是为了在
     // 「一条都不剩」时能退回去 —— 档位判错 / 目录异常时宁可多列，也不给空列表。
     const candidates = hideUnlisted ? alive.filter((model) => model.hidden !== true) : alive
-    const allowed = showAllTiers ? candidates : candidates.filter((model) => !tierBlocked(model.apiId, cached.tier))
+    // ⚠ 探测把**全部**条目标成 absent 时必须退回原目录：凭据过期 / 网关抖动会让一次
+    // 刷新把整个模型列表写空（README 铁律 5：config.models 必须有内容）。代价不对称 ——
+    // 多列一条只是点了报错，列空了是整个 provider 在界面上消失。
+    const base = candidates.length > 0 ? candidates : visible
+    const allowed = showAllTiers ? base : base.filter((model) => !tierBlocked(model.apiId, cached.tier))
     // 同 base 的「档位条目 + 无前缀积分条目」是同一模型的两条计费记录
     // （国内站 deepseek-flash 实测两条字段逐项相同、只差 UUID 和 129 秒），
     // 对账号没区别时列两条只会让人选两次。保留档位那条。
     // 想看全量：MAGPIE_MONKEYCODE_SHOW_CREDIT_TWINS=1（hideCreditTwins 自己的逃生阀）。
-    const deduped = hideCreditTwins(allowed.length > 0 ? allowed : candidates)
-    const shown = deduped.length > 0 ? deduped : candidates
+    const deduped = hideCreditTwins(allowed.length > 0 ? allowed : base)
+    const shown = deduped.length > 0 ? deduped : base
     for (const model of shown) {
       const blocked = tierBlocked(model.apiId, cached.tier)
       const protocol = model.protocol ?? "anthropic"
@@ -230,7 +234,10 @@ function configModels(site) {
         // 窗口按目录里的值来：anthropic 通道抬到 1M（有实测），Responses 通道照平台值
         // （没有 1M 证据，报大了上游回 400，而这个 400 在 magpie 里等于「模型不可用」）。
         limit: {
-          context: Number(model.context) > 0 ? Number(model.context) : KNOWN_CONTEXT,
+          // ⚠ 平台没给（0）时**不能**退回 KNOWN_CONTEXT：那条路正是 1M 本身，
+          // 等于把上面这句注释反过来做（实测 Responses 条目平台不给 context_limit）。
+          // 0 = 让 magpie 自己去查模型库（HOOKS 十一之三），不编一个数字。
+          context: Number(model.context) > 0 ? Number(model.context) : 0,
           output: Number(model.output) > 0 ? Number(model.output) : MAX_OUTPUT,
         },
         modalities: { input: model.image ? ["text", "image"] : ["text"], output: ["text"] },
@@ -544,7 +551,10 @@ async function modelErrorAs404(response) {
     return response
   }
   if (/invalid ohmyagent request|signature|invalid api key|unauthori[sz]ed/i.test(text)) return response
-  if (/forbidden|no access|无权访问|不存在|not found|model/i.test(text)) {
+  // 只认「模型不存在 / 无权访问」这一族。别加 `|model` 这种宽词：上游 5xx 的正文里
+  // 常有 "model upstream overloaded"，翻成 404 会把「重试就好」说成「模型坏了」
+  // （ERROR-CODES.md R4）。
+  if (/forbidden|no access|无权访问|不存在|not found|model not found/i.test(text)) {
     const headers = new Headers(response.headers)
     if (!headers.get("content-type")) headers.set("content-type", "application/json; charset=utf-8")
     return new Response(text, { status: 404, statusText: "Model Not Available", headers })

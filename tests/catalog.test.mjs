@@ -166,10 +166,8 @@ test("probeVerdict：Responses 模型必须打 /responses（打错端点会误�
   assert.equal(seen[0].body.instructions.length > 0, true, "签名要的 prompt 必须在 body 里")
 })
 
-test("refreshCatalog 带 credential 时会把可用性探进去", async () => {
-  const { probeCatalog } = await import("../src/monkeycode/catalog.mjs")
-  assert.equal(typeof probeCatalog, "function")
-})
+// 「刷新带 credential 时会探测」从空断言改成行为断言，搬到 tests/probe-safety.test.mjs：
+// 探测现在是后台动作，断言点变成「刷新立刻落盘 / absent 不删空 / fetchImpl 被复用」。
 
 test("签名 prompt：没有 system 的请求必须补 FALLBACK_SYSTEM（否则网关一律 403）", async () => {
   const { FALLBACK_SYSTEM, parseBodyQuietly, signingPrompt } = await import("../src/monkeycode/signing.mjs")
