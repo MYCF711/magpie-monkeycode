@@ -216,7 +216,10 @@ test("找不到按钮：给 failed + 候选元素，不抛；profile 仍然删�
   })
 
   assert.equal(result.kind, "failed")
-  assert.equal(result.message, NO_BUTTON_MESSAGE)
+  // 2026-12-11 issue #19：文案改成「固定前缀 + 现场」。用户报障时贴出来的这句话
+  // 必须自带「当时页面上有哪些按钮」，否则上游一改版我们只能要账号复现。
+  assert.ok(result.message.startsWith(NO_BUTTON_MESSAGE), "固定前缀不能被改掉，实际：" + result.message)
+  assert.ok(result.message.includes("「登录」"), "要把页面上真实看到的按钮文案带进错误信息，实际：" + result.message)
   assert.deepEqual(result.candidates.map((item) => item.text), ["登录"], "把探测到的候选带回去便于排查")
   assert.equal(handle.state.closed, true)
   assert.equal(existsSync(profileDir), false)

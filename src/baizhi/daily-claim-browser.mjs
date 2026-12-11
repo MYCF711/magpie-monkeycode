@@ -533,7 +533,22 @@ export async function claimDailyCreditInBrowser({
       await sleep(400)
     }
     if (picked?.found !== true) {
-      return { kind: "failed", message: NO_BUTTON_MESSAGE, candidates: picked?.candidates ?? [] }
+      // 把「页面上到底有什么按钮」带进错误信息（2026-12-11 issue #19）。
+      //
+      // 为什么：上游改版时用户只会看到一句「没找到按钮」，报障时也说不出细节，
+      // 只能靠我们拿账号复现。而 PICK_CLAIM_SCRIPT 本来就把候选按钮抓回来了
+      // （`candidates`），只是以前没往错误文本里放 —— 加这一行，用户贴出来的报错
+      // 就自带「当时页面上有哪些按钮」，一眼能看出是改版还是登录态问题。
+      // 只列文案，不回传 URL / cookie，不新增任何请求。
+      const seen = Array.isArray(picked?.candidates)
+        ? picked.candidates.map((c) => String(c?.text ?? "").trim()).filter(Boolean).slice(0, 5)
+        : []
+      const detail = seen.length > 0 ? `（页面上看到的按钮：${seen.map((t) => `「${t}」`).join("、")}）` : "（页面上一个候选按钮都没找到）"
+      return {
+        kind: "failed",
+        message: NO_BUTTON_MESSAGE + detail,
+        candidates: picked?.candidates ?? [],
+      }
     }
     const rect = picked.rect ?? {}
     if (!(rect.width > 0 && rect.height > 0)) {
