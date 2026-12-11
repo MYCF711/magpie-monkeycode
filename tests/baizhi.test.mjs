@@ -669,6 +669,37 @@ test("已知能力表：只有 4 条 deepseek 声明窗口，图片只给明确�
   assert.equal(knownBaizhiModel("glm-5").image, undefined, "不知道就不写，不是写 false")
 })
 
+test("deepseek-flash 标 image（issue #20）：同一族的 deepseek-v4-flash 必须仍不标", () => {
+  // 2026-12-12 @Luvric0574 实测：deepseek-flash 后端是多模态的
+  // deepseek-v4.1-flash-1017，带图直发达 200，input tokens 35 → 226（图被真实编码）。
+  // 不标的后果不是「少个能力」——magpie 会把每轮带图对话先转识图模型，既多一跳
+  // 又把模型自己的视觉绕过（issue #20 的原话：「静默烧识图模型」）。
+  assert.equal(knownBaizhiModel("deepseek-flash").image, true, "实测能看图就必须标，否则每轮多绕一次识图")
+
+  // 边界必须一起钉死：deepseek-v4-flash 是 0731 那条**本身没有视觉**的模型，
+  // 它是「模型能力如此」而不是「标注漏了」。为了修 #20 顺手把它也标上，
+  // 就是拿一条新的错误换掉旧的 —— 所以这里显式断言它**不标**。
+  assert.equal(knownBaizhiModel("deepseek-v4-flash").image, undefined,
+    "0731 版本身无视觉，不能跟着标")
+})
+
+test("deepseek-flash 的 image 标记要真的传到 magpie 能力字段（issue #20）", async () => {
+  const { _internal } = await import("../src/baizhi/runtime.mjs")
+  const entry = _internal.modelEntry(BAIZHI, "deepseek-flash", "DeepSeek Flash")
+  // 这三处是 magpie 判断「能不能直接收图」的全部依据，缺一处都等于没标：
+  // modalities.input 决定模型卡片，capabilities.input.image 决定路由，
+  // attachment 决定附件能不能过。少标一处，带图对话仍会被前置到识图模型。
+  assert.deepEqual(entry.modalities.input, ["text", "image"], "模态要声明能收图")
+  assert.equal(entry.capabilities.input.image, true, "能力位要开")
+  assert.equal(entry.capabilities.attachment, true, "附件位要开")
+
+  // 反向：没标的模型必须三处都是「不能收图」，否则上面的断言等于没测
+  const plain = _internal.modelEntry(BAIZHI, "glm-5", "GLM-5")
+  assert.deepEqual(plain.modalities.input, ["text"])
+  assert.equal(plain.capabilities.input.image, false)
+  assert.equal(plain.capabilities.attachment, false)
+})
+
 test("textOnly 窗口必须把标记带到 magpie（否则宿主报 used 必填）", async () => {
   const { usageWindow } = await import("../src/quota.mjs")
   const window = usageWindow({ name: "今日消耗", textOnly: true, display: "12 积分 / 3 次调用" })

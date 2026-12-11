@@ -42,7 +42,13 @@ export const BAIZHI_KNOWN_MODELS = Object.freeze([
   { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", context: BAIZHI_MAX_CONTEXT },
   { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", context: BAIZHI_MAX_CONTEXT },
   { id: "deepseek-v4-flash-vision-exp", name: "DeepSeek V4 Flash Vision (exp)", context: BAIZHI_MAX_CONTEXT, image: true },
-  { id: "deepseek-flash", name: "DeepSeek Flash", context: BAIZHI_MAX_CONTEXT },
+  // 2026-12-12 issue #20（@Luvric0574 实测）：这个 id 的后端其实是多模态的
+  // `deepseek-v4.1-flash-1017`，带图直发能看图（真实编码：input tokens 35 → 226，
+  // 并正确答出测试图的红底蓝心）。不给 image 标记的后果不是「少个能力」：
+  // magpie 会把每一轮带图对话**先转给识图模型**再过一道，既多一跳延迟，
+  // 又把模型自己的视觉绕过去了。
+  // 注意与 `deepseek-v4-flash`（0731，无视觉）区分：那条保持不标是对的。
+  { id: "deepseek-flash", name: "DeepSeek Flash", context: BAIZHI_MAX_CONTEXT, image: true },
   { id: "minimax-m2.7", name: "MiniMax M2.7", image: true },
   { id: "minimax-m2.5", name: "MiniMax M2.5" },
   { id: "glm-5.1", name: "GLM-5.1", image: true },
